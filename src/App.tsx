@@ -42,7 +42,7 @@ import {
   type StatusToastTone
 } from "./utils/statusToast";
 import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
-import { WorkerInferenceError, type InferenceErrorState } from "./types/inference";
+import type { InferenceErrorState } from "./types/inference";
 import {
   MAX_EDIT_STATES,
   MAX_MASK_COMMANDS,
@@ -62,6 +62,18 @@ import {
   type SessionSummary,
   type WorkspaceTab
 } from "./types/document";
+import {
+  beginHistoryStep,
+  buildLazyDocEditStates,
+  createHistoryNavState,
+  decodeActiveArchiveBlobs,
+  decodeActiveSessionBlobs,
+  hydrateDocEditState,
+  invalidateHistoryNav,
+  isHistoryNavRequestCurrent,
+  serializeDocEditStates,
+  type DocEditState
+} from "./utils/editStateHistory";
 import {
   applyRedactionsToRgba,
   compositeAnnotateAndRedactOnCanvas,
@@ -178,6 +190,13 @@ import {
   compositeMaskedRegion
 } from "./utils/compositing";
 import {
+  applyTonalDabToTileCache,
+  applyTonalStrokeSegmentToTileCache,
+  type SpongeMode,
+  type TonalBrushTool,
+  type TonalRange
+} from "./utils/tonalBrush";
+import {
   type DefectDetectionOptions,
   type DefectDetectionResult,
   type DefectPolarity
@@ -198,13 +217,14 @@ import {
   type HealBlendMode
 } from "./utils/healing";
 import {
+  createLensBlurContext,
   DEFAULT_LENS_BLUR_PARAMS,
   findForegroundFocusPoint,
   formatFocusDepthLabel,
   LENS_BLUR_PROXY_MAX_EDGE,
-  renderDepthLensBlur,
   renderDepthMapPreview,
-  sampleDepthAt
+  sampleDepthAt,
+  type LensBlurContext
 } from "./utils/lensBlur";
 import { createCanvasTileReader, RetouchTileCache } from "./utils/retouchTileCache";
 import {
@@ -291,7 +311,11 @@ import {
   tintMaskRgbaToOverlay
 } from "./utils/editMaskProxy";
 import {
-  faceOverlapsMask,
+  computeAlignedFaceBounds,
+  doesAlignedFaceOverlapMask,
+  estimateSimilarityTransform,
+  FACE_RESTORE_INPUT_SIZE,
+  FFHQ_TEMPLATE_512,
   hitTestDetectedFace,
   type DetectedFace,
   type FaceRestoreTarget
@@ -314,8 +338,10 @@ import { computeAspectLockedDimensions, parseDimensionDraft } from "./utils/expo
 import {
   classifyImageFile,
   computeFitDimensions,
+  extractDroppedFiles,
   getUnsupportedFormatGuidance,
   isSupportedImageFile,
+  MAX_DROP_FILES,
   resolveImageFormatLabel,
   resolveImageMimeType,
   routeDroppedFiles,
@@ -436,6 +462,7 @@ import {
   isEditableTarget,
   isExportShortcut,
   isInteractiveSpaceTarget,
+  isRetouchTool as isRetouchEditorTool,
   loadSingleKeyShortcutMode,
   resolveBeforeAfterShortcut,
   resolveBrushShortcut,
@@ -539,7 +566,8 @@ type CutoutBrushMode = "keep" | "remove";
 type CutoutMaskTarget = "edit" | "restore" | "enhance";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
 type Tool = EditorTool;
-type RetouchTool = "clone" | "heal";
+type SourceRetouchTool = "clone" | "heal";
+type RetouchTool = SourceRetouchTool | TonalBrushTool;
 interface RetouchToolSettings {
   brush: number;
   hardness: number;
@@ -547,10 +575,37 @@ interface RetouchToolSettings {
   aligned: boolean;
   blendMode: HealBlendMode;
 }
-const DEFAULT_RETOUCH_SETTINGS: Record<RetouchTool, RetouchToolSettings> = {
+const DEFAULT_RETOUCH_SETTINGS: Record<SourceRetouchTool, RetouchToolSettings> = {
   clone: { brush: 24, hardness: 75, opacity: 100, aligned: true, blendMode: "normal" },
   heal: { brush: 24, hardness: 65, opacity: 100, aligned: true, blendMode: "normal" }
 };
+interface DodgeBurnSettings {
+  brush: number;
+  hardness: number;
+  exposure: number;
+  range: TonalRange;
+  protectTones: boolean;
+}
+interface SpongeSettings {
+  brush: number;
+  hardness: number;
+  flow: number;
+  mode: SpongeMode;
+  vibrance: boolean;
+}
+interface TonalRetouchSettings {
+  dodge: DodgeBurnSettings;
+  burn: DodgeBurnSettings;
+  sponge: SpongeSettings;
+}
+const DEFAULT_TONAL_RETOUCH_SETTINGS: TonalRetouchSettings = {
+  dodge: { brush: 32, hardness: 35, exposure: 25, range: "midtones", protectTones: true },
+  burn: { brush: 32, hardness: 35, exposure: 25, range: "midtones", protectTones: true },
+  sponge: { brush: 32, hardness: 40, flow: 50, mode: "desaturate", vibrance: true }
+};
+function isTonalBrushTool(t: Tool): t is TonalBrushTool {
+  return t === "dodge" || t === "burn" || t === "sponge";
+}
 type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "overlay" | "frame" | "annotate" | "redact";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
@@ -562,7 +617,10 @@ interface SnapshotCompareState {
   afterLabel: string;
 }
 interface DiscardedBranchTip {
-  canvas: HTMLCanvasElement;
+  canvas: HTMLCanvasElement | null;
+  blob?: Blob;
+  width: number;
+  height: number;
   crop?: Rect;
   op?: EditOperation;
   redoCount: number;
@@ -604,6 +662,9 @@ const RESTORE_TOOLS: readonly RestoreToolMeta[] = [
   { id: "dustScratch", label: "Dust", fullName: "Dust & Scratches", hint: "Auto-detect dust specks and scratches" },
   { id: "clone", label: "Clone", fullName: "Clone Stamp", hint: "Alt+click source, then paint pixels" },
   { id: "heal", label: "Heal", fullName: "Healing Brush", hint: "Alt+click source, then seamlessly blend" },
+  { id: "dodge", label: "Dodge", fullName: "Dodge Brush", hint: "Paint to lighten shadows, midtones, or highlights" },
+  { id: "burn", label: "Burn", fullName: "Burn Brush", hint: "Paint to darken shadows, midtones, or highlights" },
+  { id: "sponge", label: "Sponge", fullName: "Sponge Brush", hint: "Paint to saturate or desaturate local color" },
   { id: "hand", label: "Hand", fullName: "Hand Pan", hint: "Drag to pan around zoomed canvas" }
 ];
 
@@ -685,6 +746,31 @@ function RestoreToolIcon({ tool }: { tool: Tool }) {
         <svg {...common}>
           <path d="m18.5 5.5-13 13a3.54 3.54 0 0 1-5-5l13-13a3.54 3.54 0 0 1 5 5z" />
           <path d="M10 10h.01M14 14h.01M14 10h.01M10 14h.01" />
+        </svg>
+      );
+    case "dodge":
+      return (
+        <svg {...common}>
+          <circle cx="14.5" cy="9.5" r="5" />
+          <path d="M11 13 4 20" />
+          <path d="M14.5 2.5v1M21.5 9.5h-1M19.4 4.6l-.7.7" />
+        </svg>
+      );
+    case "burn":
+      return (
+        <svg {...common}>
+          <path d="M12 3c.5 3.2-3 5.2-3 9a5 5 0 0 0 10 0c0-3-2-5.5-3.5-7-.2 1.8-1.3 2.8-2.5 3 1-1.8 1-3.5-1-5z" />
+          <path d="M12 17a2 2 0 0 1-2-2" />
+        </svg>
+      );
+    case "sponge":
+      return (
+        <svg {...common}>
+          <rect x="3.5" y="6.5" width="17" height="11" rx="4" />
+          <circle cx="8.5" cy="10.5" r="0.9" fill="currentColor" stroke="none" />
+          <circle cx="12.5" cy="13.5" r="0.9" fill="currentColor" stroke="none" />
+          <circle cx="15.5" cy="10" r="0.9" fill="currentColor" stroke="none" />
+          <circle cx="10" cy="14" r="0.7" fill="currentColor" stroke="none" />
         </svg>
       );
     case "hand":
@@ -868,6 +954,7 @@ export default function App() {
   const fileRef = useRef<HTMLInputElement>(null);
   const kromaFileRef = useRef<HTMLInputElement>(null);
   const batchFileRef = useRef<HTMLInputElement>(null);
+  const batchFolderRef = useRef<HTMLInputElement>(null);
   const maskFileRef = useRef<HTMLInputElement>(null);
   const requestControllerRef = useRef<WorkerRequestController | null>(null);
   const cancelEpochRef = useRef<number>(0);
@@ -891,22 +978,9 @@ export default function App() {
   const batchUndoIdRef = useRef<number>(0);
 
   const docRef = useRef<ImageDocument | null>(null);
-  const docStatesRef = useRef<
-    {
-      canvas: HTMLCanvasElement;
-      crop?: Rect;
-      op?: EditOperation;
-      blob?: Blob;
-      thumbBlob?: Blob;
-      maskHistory?: {
-        commands: MaskCommand[];
-        commandIdx: number;
-        checkpointMask: HTMLCanvasElement | null;
-        checkpointBlob?: Blob;
-      };
-    }[]
-  >([]);
+  const docStatesRef = useRef<DocEditState[]>([]);
   const docStateIdxRef = useRef<number>(-1);
+  const historyNavRef = useRef(createHistoryNavState());
   const checkpointMaskRef = useRef<HTMLCanvasElement | null>(null);
   const checkpointBlobCacheRef = useRef(createVersionedCanvasBlobCache());
   const checkpointBoundsRef = useRef<Rect | null | undefined>(null);
@@ -999,7 +1073,12 @@ export default function App() {
   const imgInfoRef = useRef<string>("");
   const busyRef = useRef<boolean>(false);
   const batchRunningRef = useRef<boolean>(false);
-  const handleDroppedFilesRef = useRef<(files: FileList | readonly File[] | null | undefined) => void>(() => {});
+  const handleDroppedFilesRef = useRef<
+    (
+      files: FileList | readonly File[] | null | undefined,
+      options?: { fromDirectory?: boolean; truncated?: boolean }
+    ) => void
+  >(() => {});
   const primaryMod = useMemo(() => getPrimaryModifierLabel(), []);
   const initialRouteCmd = useMemo(
     () => (typeof window !== "undefined" ? parseUrlCommand(window.location.search, window.location.hash) : null),
@@ -1126,7 +1205,8 @@ export default function App() {
     onDismiss: dismissMetadataInspector
   });
   const [tool, setTool] = useState<Tool>(initialRouteCmd?.tool ?? "brush");
-  const [retouchSettings, setRetouchSettings] = useState<Record<RetouchTool, RetouchToolSettings>>(DEFAULT_RETOUCH_SETTINGS);
+  const [retouchSettings, setRetouchSettings] = useState<Record<SourceRetouchTool, RetouchToolSettings>>(DEFAULT_RETOUCH_SETTINGS);
+  const [tonalSettings, setTonalSettings] = useState<TonalRetouchSettings>(DEFAULT_TONAL_RETOUCH_SETTINGS);
   const [retouchSource, setRetouchSource] = useState<Point | null>(null);
   const [pickingRetouchSource, setPickingRetouchSource] = useState(false);
   const [altDown, setAltDown] = useState(false);
@@ -1258,6 +1338,7 @@ export default function App() {
   const presetBundleInputRef = useRef<HTMLInputElement | null>(null);
   const [editMaskTool, setEditMaskTool] = useState<EditMaskTool | null>(null);
   const [editMaskBrushSize, setEditMaskBrushSize] = useState(48);
+  const [editMaskFlow, setEditMaskFlow] = useState(100);
   const [editMaskFeather, setEditMaskFeather] = useState(0);
   const [editMaskShowOverlay, setEditMaskShowOverlay] = useState(true);
   const [hasEditMask, setHasEditMask] = useState(false);
@@ -1267,7 +1348,6 @@ export default function App() {
   const [editLinearGradient, setEditLinearGradient] = useState<LinearGradientSpec | null>(null);
   const [editRadialGradient, setEditRadialGradient] = useState<RadialGradientSpec | null>(null);
   const [editMaskCursor, setEditMaskCursor] = useState<string>("crosshair");
-  const [pendingWorkspaceTab, setPendingWorkspaceTab] = useState<WorkspaceTab | null>(null);
   const [histogram, setHistogram] = useState<HistogramData | null>(null);
   const changedAdjCount = useMemo(() => countModifiedAdjustments(adj), [adj]);
   const hasUncommittedAdj = changedAdjCount > 0;
@@ -1319,6 +1399,22 @@ export default function App() {
   const overlayItemsRef = useRef<OverlayItem[]>([]);
   const [overlaySelectedId, setOverlaySelectedId] = useState<string | null>(null);
   const overlaySelectedIdRef = useRef<string | null>(null);
+  const overlayHistoryRef = useRef<OverlayItem[][]>([[]]);
+  const overlayHistoryIdxRef = useRef(0);
+  const [overlayCanUndo, setOverlayCanUndo] = useState(false);
+  const [overlayCanRedo, setOverlayCanRedo] = useState(false);
+  const overlaySliderDirtyRef = useRef(false);
+  const overlayActionsRef = useRef<{
+    undoOverlay: () => void;
+    redoOverlay: () => void;
+    deleteOverlay: () => void;
+    nudgeOverlay: (dx: number, dy: number) => void;
+  }>({
+    undoOverlay: () => {},
+    redoOverlay: () => {},
+    deleteOverlay: () => {},
+    nudgeOverlay: () => {}
+  });
   const [overlayCursor, setOverlayCursor] = useState("default");
   const [overlayApplying, setOverlayApplying] = useState(false);
   const overlayFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1480,6 +1576,8 @@ export default function App() {
     width: number;
     height: number;
     imageVersion: number;
+    context: LensBlurContext;
+    outputImageData: ImageData | null;
   } | null>(null);
   const lensBlurRafRef = useRef<number | null>(null);
   const lensBlurDraggingRef = useRef(false);
@@ -1572,17 +1670,26 @@ export default function App() {
   const [webGpuSupported, setWebGpuSupported] = useState(false);
   const [engine, setEngine] = useState<Engine>("wasm");
   const [status, setStatus] = useState<Status>("idle");
-  const [messageState, setMessageState] = useState<{ text: string; seq: number }>({
+  const [messageState, setMessageState] = useState<{
+    text: string;
+    seq: number;
+    showToast: boolean;
+  }>({
     text: INITIAL_STATUS_MESSAGE,
-    seq: 0
+    seq: 0,
+    showToast: true
   });
   const message = messageState.text;
-  const setMessage = useCallback((next: string | ((prev: string) => string)) => {
-    setMessageState(prev => {
-      const text = typeof next === "function" ? next(prev.text) : next;
-      return { text, seq: prev.seq + 1 };
-    });
-  }, []);
+  const setMessage = useCallback(
+    (next: string | ((prev: string) => string), options?: { showToast?: boolean }) => {
+      const showToast = options?.showToast ?? true;
+      setMessageState(prev => {
+        const text = typeof next === "function" ? next(prev.text) : next;
+        return { text, seq: prev.seq + 1, showToast };
+      });
+    },
+    []
+  );
   const [statusToast, setStatusToast] = useState<{
     id: number;
     message: string;
@@ -1876,23 +1983,14 @@ export default function App() {
     }
 
     try {
-      const persistedStates: PersistedEditState[] = [];
-      for (const entry of states) {
-        if (seq !== autosaveSeqRef.current) return;
-        if (!entry.blob) {
-          entry.blob = await canvasToBlob(entry.canvas, "image/png");
-        }
-        persistedStates.push({
-          imageBlob: entry.blob,
-          width: entry.canvas.width,
-          height: entry.canvas.height,
-          crop: entry.crop,
-          op: entry.op
-        });
-      }
+      const persistedStates: PersistedEditState[] | null = await serializeDocEditStates(states, {
+        encodeCanvas: canvasToBlob,
+        isCancelled: () => seq !== autosaveSeqRef.current
+      });
+      if (!persistedStates || seq !== autosaveSeqRef.current) return;
 
       const activeEntry = states[stateIdx];
-      if (!activeEntry.thumbBlob) {
+      if (!activeEntry.thumbBlob && activeEntry.canvas) {
         activeEntry.thumbBlob = await createThumbnailBlob(activeEntry.canvas, 96);
       }
 
@@ -2374,10 +2472,15 @@ export default function App() {
       setCropWInput("");
       setCropHInput("");
       overlayDragRef.current = null;
+      overlaySliderDirtyRef.current = false;
       overlayItemsRef.current = [];
       setOverlayItems([]);
       overlaySelectedIdRef.current = null;
       setOverlaySelectedId(null);
+      overlayHistoryRef.current = [[]];
+      overlayHistoryIdxRef.current = 0;
+      setOverlayCanUndo(false);
+      setOverlayCanRedo(false);
       for (const asset of overlayAssetsRef.current.values()) {
         releaseCanvas(asset.proxyCanvas);
         URL.revokeObjectURL(asset.thumbUrl);
@@ -2436,6 +2539,7 @@ export default function App() {
       snap.height = source.height;
       snap.getContext("2d")!.drawImage(source, 0, 0);
 
+      invalidateHistoryNav(historyNavRef.current);
       const redoCount = docStatesRef.current.length - 1 - docStateIdxRef.current;
       if (redoCount >= 2 && snapshotsRef.current.length < MAX_PROJECT_SNAPSHOTS) {
         const redoTip = docStatesRef.current[docStatesRef.current.length - 1];
@@ -2446,6 +2550,19 @@ export default function App() {
           tipClone.getContext("2d")!.drawImage(redoTip.canvas, 0, 0);
           setDiscardedBranchTip({
             canvas: tipClone,
+            blob: redoTip.blob,
+            width: tipClone.width,
+            height: tipClone.height,
+            crop: redoTip.crop,
+            op: redoTip.op,
+            redoCount
+          });
+        } else if (redoTip?.blob && redoTip.width > 0 && redoTip.height > 0) {
+          setDiscardedBranchTip({
+            canvas: null,
+            blob: redoTip.blob,
+            width: redoTip.width,
+            height: redoTip.height,
             crop: redoTip.crop,
             op: redoTip.op,
             redoCount
@@ -2454,7 +2571,7 @@ export default function App() {
       }
 
       const next = docStatesRef.current.slice(0, docStateIdxRef.current + 1);
-      next.push({ canvas: snap, crop, op });
+      next.push({ canvas: snap, width: snap.width, height: snap.height, crop, op });
       if (next.length > MAX_EDIT_STATES) next.shift();
       docStatesRef.current = next;
       docStateIdxRef.current = next.length - 1;
@@ -2467,31 +2584,85 @@ export default function App() {
     [loadWorkingCanvas, saveActiveMaskHistory, scheduleAutosave]
   );
 
+  const navigateEditHistory = useCallback(
+    async (delta: -1 | 1) => {
+      if (busy) return;
+      const req = beginHistoryStep(
+        historyNavRef.current,
+        docStatesRef.current,
+        docStateIdxRef.current,
+        docIdRef.current,
+        delta
+      );
+      if (!req) return;
+
+      const applyState = (canvas: HTMLCanvasElement) => {
+        saveActiveMaskHistory();
+        docStateIdxRef.current = req.targetIdx;
+        loadWorkingCanvas(canvas, req.targetState.crop, undefined, {
+          preserveViewport: true,
+          maskHistory: req.targetState.maskHistory
+        });
+        scheduleAutosave(250);
+        setMessage(
+          delta < 0
+            ? `Reverted to ${req.targetState.op?.label ?? "original image"}.`
+            : `Reapplied ${req.targetState.op?.label ?? "edit"}.`
+        );
+      };
+
+      if (req.targetState.canvas) {
+        applyState(req.targetState.canvas);
+        return;
+      }
+
+      try {
+        const decodedCanvas = await hydrateDocEditState(
+          req.targetState,
+          blobToCanvas,
+          MAX_SOURCE_PIXELS
+        );
+        if (
+          !isHistoryNavRequestCurrent(
+            historyNavRef.current,
+            req,
+            docIdRef.current,
+            docStatesRef.current
+          )
+        ) {
+          return;
+        }
+        historyNavRef.current.pendingIdx = null;
+        applyState(decodedCanvas);
+      } catch (err) {
+        if (
+          isHistoryNavRequestCurrent(
+            historyNavRef.current,
+            req,
+            docIdRef.current,
+            docStatesRef.current
+          )
+        ) {
+          historyNavRef.current.pendingIdx = null;
+          setStatus("error");
+          setMessage(
+            err instanceof ImagePixelLimitError
+              ? err.message
+              : "Could not decode edit history state; its stored image data may be corrupted."
+          );
+        }
+      }
+    },
+    [busy, loadWorkingCanvas, saveActiveMaskHistory, scheduleAutosave]
+  );
+
   const undoEdit = useCallback(() => {
-    if (busy || docStateIdxRef.current <= 0) return;
-    saveActiveMaskHistory();
-    docStateIdxRef.current -= 1;
-    const state = docStatesRef.current[docStateIdxRef.current];
-    loadWorkingCanvas(state.canvas, state.crop, undefined, {
-      preserveViewport: true,
-      maskHistory: state.maskHistory
-    });
-    scheduleAutosave(250);
-    setMessage(`Reverted to ${state.op?.label ?? "original image"}.`);
-  }, [busy, loadWorkingCanvas, saveActiveMaskHistory, scheduleAutosave]);
+    void navigateEditHistory(-1);
+  }, [navigateEditHistory]);
 
   const redoEdit = useCallback(() => {
-    if (busy || docStateIdxRef.current >= docStatesRef.current.length - 1) return;
-    saveActiveMaskHistory();
-    docStateIdxRef.current += 1;
-    const state = docStatesRef.current[docStateIdxRef.current];
-    loadWorkingCanvas(state.canvas, state.crop, undefined, {
-      preserveViewport: true,
-      maskHistory: state.maskHistory
-    });
-    scheduleAutosave(250);
-    setMessage(`Reapplied ${state.op?.label ?? "edit"}.`);
-  }, [busy, loadWorkingCanvas, saveActiveMaskHistory, scheduleAutosave]);
+    void navigateEditHistory(1);
+  }, [navigateEditHistory]);
 
   useEffect(() => {
     const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
@@ -2517,7 +2688,7 @@ export default function App() {
     }
     const state = docStatesRef.current[docStateIdxRef.current];
     const stage = stageRef.current;
-    if (state) {
+    if (state?.canvas) {
       const { width, height } = computePreviewProxyDimensions(
         state.canvas.width,
         state.canvas.height,
@@ -2834,7 +3005,7 @@ export default function App() {
     }
     const state = docStatesRef.current[docStateIdxRef.current];
     const previewEl = previewCanvas.current;
-    if (!state || !previewEl) return;
+    if (!state?.canvas || !previewEl) return;
 
     cancelPreviewFrame();
 
@@ -2864,7 +3035,7 @@ export default function App() {
       previewRafRef.current = null;
       const currentState = docStatesRef.current[docStateIdxRef.current];
       const currentPreview = previewCanvas.current;
-      if (!currentState || !currentPreview) return;
+      if (!currentState?.canvas || !currentPreview) return;
 
       const stage = stageRef.current;
       const { width, height } = computePreviewProxyDimensions(
@@ -3088,7 +3259,7 @@ export default function App() {
       if (restoreBase) {
         const state = docStatesRef.current[docStateIdxRef.current];
         const base = imageCanvas.current;
-        if (state && base) {
+        if (state?.canvas && base) {
           base.width = state.canvas.width;
           base.height = state.canvas.height;
           const ctx = base.getContext("2d", { willReadFrequently: true })!;
@@ -3481,6 +3652,7 @@ export default function App() {
     const hasDraggedFiles = (dt: DataTransfer | null): boolean => {
       if (!dt) return false;
       if (dt.files && dt.files.length > 0) return true;
+      if (dt.items && dt.items.length > 0) return true;
       return Array.from(dt.types || []).includes("Files");
     };
 
@@ -3495,7 +3667,12 @@ export default function App() {
       e.preventDefault();
       stageDragDepthRef.current = 0;
       setStageDragOver(false);
-      handleDroppedFilesRef.current(e.dataTransfer?.files);
+      void extractDroppedFiles(e.dataTransfer).then(result => {
+        handleDroppedFilesRef.current(result.files, {
+          fromDirectory: result.fromDirectory,
+          truncated: result.truncated
+        });
+      });
     };
 
     window.addEventListener("dragover", onWindowDragOver);
@@ -3664,11 +3841,6 @@ export default function App() {
           setPendingCardinalTransform(null);
           return;
         }
-        if (pendingWorkspaceTab) {
-          e.preventDefault();
-          setPendingWorkspaceTab(null);
-          return;
-        }
         if (textActive) {
           e.preventDefault();
           setTextActive(false);
@@ -3743,8 +3915,7 @@ export default function App() {
             showExport,
             showProjectsDrawer,
             textActive,
-            pendingSwitch: Boolean(pendingSwitch),
-            pendingWorkspaceTab: Boolean(pendingWorkspaceTab || pendingCardinalTransform)
+            pendingSwitch: Boolean(pendingSwitch || pendingCardinalTransform)
           })
         ) {
           openExportModal();
@@ -3804,6 +3975,28 @@ export default function App() {
         }
       }
       if (
+        (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown") &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !(busy || batchRunning || overlayApplying) &&
+        !showExport &&
+        !showProjectsDrawer &&
+        !(showResult || showResultRef.current) &&
+        workspace === "edit" &&
+        activeEditSection === "overlay" &&
+        Boolean(fileName) &&
+        Boolean(overlaySelectedIdRef.current)
+      ) {
+        const step = e.shiftKey ? 10 : 1;
+        e.preventDefault();
+        if (e.key === "ArrowLeft") overlayActionsRef.current.nudgeOverlay(-step, 0);
+        else if (e.key === "ArrowRight") overlayActionsRef.current.nudgeOverlay(step, 0);
+        else if (e.key === "ArrowUp") overlayActionsRef.current.nudgeOverlay(0, -step);
+        else if (e.key === "ArrowDown") overlayActionsRef.current.nudgeOverlay(0, step);
+        return;
+      }
+      if (
         (e.key === "Delete" || e.key === "Backspace") &&
         !e.ctrlKey &&
         !e.metaKey &&
@@ -3816,6 +4009,11 @@ export default function App() {
         workspace === "edit" &&
         Boolean(fileName)
       ) {
+        if (activeEditSection === "overlay" && overlaySelectedIdRef.current && !overlayApplying) {
+          e.preventDefault();
+          overlayActionsRef.current.deleteOverlay();
+          return;
+        }
         if (activeEditSection === "annotate" && annotateSelectedIdRef.current) {
           e.preventDefault();
           annotateRedactActionsRef.current.deleteAnnotation();
@@ -3865,14 +4063,16 @@ export default function App() {
             return;
           }
         }
+        const isOverlayStage = workspace === "edit" && activeEditSection === "overlay" && !resultOpen && Boolean(fileName);
         const isAnnotateStage = workspace === "edit" && activeEditSection === "annotate" && !resultOpen && Boolean(fileName);
         const isRedactStage = workspace === "edit" && activeEditSection === "redact" && !resultOpen && Boolean(fileName);
+        const hasOverlayDrafts = overlayItemsRef.current.length > 0;
         const hasAnnotateDrafts = annotateItemsRef.current.length > 0;
         const hasRedactDrafts = redactRegionsRef.current.length > 0;
         const action = resolveUndoRedoAction(direction, {
           workspace,
           tool,
-          busy: busy || batchRunning,
+          busy: busy || batchRunning || overlayApplying,
           showExport,
           showResult: resultOpen,
           commandIdx: commandIdxRef.current,
@@ -3880,6 +4080,10 @@ export default function App() {
           cutoutActive,
           cutoutCommandIdx: cutoutCommandIdxRef.current,
           cutoutCommandCount: cutoutCommandsRef.current.length,
+          overlayActive: isOverlayStage,
+          overlayHistoryIdx: overlayHistoryIdxRef.current,
+          overlayHistoryCount: overlayHistoryRef.current.length,
+          overlayHasDrafts: hasOverlayDrafts,
           annotateActive: isAnnotateStage,
           annotateHistoryIdx: annotateHistoryIdxRef.current,
           annotateHistoryCount: annotateHistoryRef.current.length,
@@ -3898,6 +4102,8 @@ export default function App() {
           else if (action === "redo-mask") redo();
           else if (action === "undo-cutout") undoCutoutTouchup();
           else if (action === "redo-cutout") redoCutoutTouchup();
+          else if (action === "undo-overlay") overlayActionsRef.current.undoOverlay();
+          else if (action === "redo-overlay") overlayActionsRef.current.redoOverlay();
           else if (action === "undo-annotate") annotateRedactActionsRef.current.undoAnnotate();
           else if (action === "redo-annotate") annotateRedactActionsRef.current.redoAnnotate();
           else if (action === "undo-redact") annotateRedactActionsRef.current.undoRedact();
@@ -3908,18 +4114,17 @@ export default function App() {
           workspace === "edit" &&
           !e.altKey &&
           direction === "undo" &&
-          !(busy || batchRunning) &&
+          !(busy || batchRunning || overlayApplying) &&
           !showExport &&
           !resultOpen &&
-          (hasAnnotateDrafts || hasRedactDrafts) &&
+          (hasOverlayDrafts || hasAnnotateDrafts || hasRedactDrafts) &&
           docStateIdxRef.current > 0
         ) {
           e.preventDefault();
-          setMessage("No more stage steps to undo. Apply or cancel Annotate/Redact drafts before undoing document edits.");
+          setMessage("No more stage steps to undo. Apply or cancel Overlay/Annotate/Redact drafts before undoing document edits.");
         } else if (
           workspace === "restore" &&
-          tool !== "clone" &&
-          tool !== "heal" &&
+          !isRetouchEditorTool(tool) &&
           !e.altKey &&
           direction === "undo" &&
           !(busy || batchRunning) &&
@@ -3939,6 +4144,10 @@ export default function App() {
         e.preventDefault();
         setShowShortcuts(s => !s);
       } else if (e.key === "Escape") {
+        if (retouchActiveRef.current) {
+          cancelAccidentalStrokeRef.current();
+          setMessage("Cancelled active retouch stroke.");
+        }
         setEyedropperTarget(null);
         setPresetEditorMode(null);
       } else if (!showExport && !showProjectsDrawer && workspace !== "batch" && !textActive) {
@@ -3995,6 +4204,15 @@ export default function App() {
                 [activeRetouch]: {
                   ...prev[activeRetouch],
                   brush: adjustBrushSize(prev[activeRetouch].brush, brushDir)
+                }
+              }));
+            } else if (isTonalBrushTool(tool)) {
+              const activeTonal = tool;
+              setTonalSettings(prev => ({
+                ...prev,
+                [activeTonal]: {
+                  ...prev[activeTonal],
+                  brush: adjustBrushSize(prev[activeTonal].brush, brushDir)
                 }
               }));
             } else {
@@ -4055,10 +4273,10 @@ export default function App() {
     redoEdit,
     busy,
     batchRunning,
+    overlayApplying,
     fileName,
     textActive,
     showExport,
-    pendingWorkspaceTab,
     pendingCardinalTransform,
     pendingSwitch,
     showProjectsDrawer,
@@ -4404,12 +4622,13 @@ export default function App() {
         setSnapshots([]);
         setSnapshotsOpen(false);
         setDiscardedBranchTip(null);
+        invalidateHistoryNav(historyNavRef.current);
         docStatesRef.current = [];
         docStateIdxRef.current = -1;
         pushDocumentState(docCanvas);
         setFileName(file.name);
         setStatus("ready");
-        setMessage("Image loaded. Use Restore, Edit, Outpaint, Enhance, or Cutout tabs above.");
+        setMessage("Image loaded.", { showToast: false });
       })
       .catch(err => {
         if (abortController.signal.aborted || isAbortError(err)) return;
@@ -4559,7 +4778,7 @@ export default function App() {
   async function restorePersistedSession(
     session: PersistedSession,
     decoded: {
-      canvases: HTMLCanvasElement[];
+      activeCanvas: HTMLCanvasElement;
       checkpoint: HTMLCanvasElement | null;
       result: HTMLCanvasElement | null;
     },
@@ -4567,6 +4786,7 @@ export default function App() {
   ) {
     docIdRef.current += 1;
     cancelEpochRef.current += 1;
+    invalidateHistoryNav(historyNavRef.current);
     requestControllerRef.current?.cancel("Loaded saved project.");
     disposePreviewContext();
     beforeCanvasRef.current = null;
@@ -4575,14 +4795,10 @@ export default function App() {
     showResultRef.current = false;
     setShowResult(false);
 
-    const restoredStates = session.editStates.map((s, idx) => ({
-      canvas: decoded.canvases[idx],
-      crop: s.crop,
-      op: s.op,
-      blob: s.imageBlob,
-      thumbBlob: idx === session.editStateIdx ? session.thumbnailBlob : undefined
-    }));
-    const clampedStateIdx = Math.max(0, Math.min(session.editStateIdx, restoredStates.length - 1));
+    const { states: restoredStates, activeIdx: clampedStateIdx } = buildLazyDocEditStates(
+      session,
+      decoded.activeCanvas
+    );
     const activeState = restoredStates[clampedStateIdx];
 
     docStatesRef.current = restoredStates;
@@ -4613,7 +4829,7 @@ export default function App() {
     closeMetadataInspector(false);
     setActiveProjectId(session.id);
 
-    loadWorkingCanvas(activeState.canvas, activeState.crop);
+    loadWorkingCanvas(decoded.activeCanvas, activeState.crop);
 
     setCheckpointMask(
       decoded.checkpoint,
@@ -4711,19 +4927,14 @@ export default function App() {
         setMessage("Saved project could not be found in local storage.");
         return;
       }
-      const canvases: HTMLCanvasElement[] = [];
-      for (const state of session.editStates) {
-        canvases.push(await blobToCanvas(state.imageBlob, MAX_SOURCE_PIXELS));
-      }
-      const checkpoint = session.document.mask.checkpointBlob
-        ? await blobToCanvas(session.document.mask.checkpointBlob, MAX_SOURCE_PIXELS)
-        : null;
-      const result = session.result
-        ? await blobToCanvas(session.result.blob, MAX_SOURCE_PIXELS)
-        : null;
+      const { activeCanvas, checkpoint, result } = await decodeActiveSessionBlobs(
+        session,
+        blobToCanvas,
+        MAX_SOURCE_PIXELS
+      );
       await restorePersistedSession(
         session,
-        { canvases, checkpoint, result },
+        { activeCanvas, checkpoint, result },
         `Opened project ${session.document.original.fileName}.`
       );
       setShowProjectsDrawer(false);
@@ -4775,7 +4986,7 @@ export default function App() {
       setExpandTop(0);
       setExpandBottom(0);
       const committed = docStatesRef.current[docStateIdxRef.current];
-      if (committed) {
+      if (committed?.canvas) {
         loadWorkingCanvas(committed.canvas, committed.crop);
       }
     }
@@ -4793,7 +5004,7 @@ export default function App() {
     if (!isDefaultAdj(adj)) {
       flushEditMaskFullResRef.current();
       const state = docStatesRef.current[docStateIdxRef.current];
-      if (state) {
+      if (state?.canvas) {
         cancelPreviewFrame();
         clearEditPreviewCanvas();
         const mask = hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null;
@@ -4959,69 +5170,27 @@ export default function App() {
     if (!file || importingArchive) return;
     setImportingArchive(true);
     try {
-      // Validate and decode completely BEFORE touching the active project
+      // Validate headers/pixel budgets in deserializeProjectArchive and decode only
+      // the active edit state plus auxiliary blobs concurrently BEFORE touching the active project.
       const session = await deserializeProjectArchive(file, MAX_SOURCE_PIXELS);
-
-      let totalDecodedPixels = 0;
-      const decodeArchiveBlob = async (blob: Blob, label: string): Promise<HTMLCanvasElement> => {
-        let canvas: HTMLCanvasElement;
-        try {
-          canvas = await blobToCanvas(blob, MAX_SOURCE_PIXELS);
-        } catch (err) {
-          if (err instanceof ImagePixelLimitError) {
-            throw new ProjectArchiveError(`Cannot import .kroma archive: ${label} ${err.message}`);
-          }
-          throw err;
+      const { activeCanvas, checkpoint, result, thumbnailBlob } = await decodeActiveArchiveBlobs(
+        session,
+        {
+          decodeBlob: blobToCanvas,
+          encodeThumbnail: createThumbnailBlob,
+          maxPixels: MAX_SOURCE_PIXELS,
+          maxTotalPixels: MAX_ARCHIVE_TOTAL_PIXELS
         }
-        const pixels = canvas.width * canvas.height;
-        if (pixels > MAX_SOURCE_PIXELS) {
-          throw new ProjectArchiveError(
-            `Cannot import .kroma archive: ${label} (${canvas.width.toLocaleString()} × ${canvas.height.toLocaleString()}) exceeds the ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`
-          );
-        }
-        totalDecodedPixels += pixels;
-        if (totalDecodedPixels > MAX_ARCHIVE_TOTAL_PIXELS) {
-          throw new ProjectArchiveError(
-            `Cannot import .kroma archive: total decoded image pixels exceed the ${(MAX_ARCHIVE_TOTAL_PIXELS / 1e6).toFixed(0)} MP archive memory limit.`
-          );
-        }
-        return canvas;
-      };
-
-      const canvases: HTMLCanvasElement[] = [];
-      for (let i = 0; i < session.editStates.length; i++) {
-        canvases.push(await decodeArchiveBlob(session.editStates[i].imageBlob, `edit state ${i}`));
-      }
-      const checkpoint = session.document.mask.checkpointBlob
-        ? await decodeArchiveBlob(session.document.mask.checkpointBlob, "mask checkpoint")
-        : null;
-      const result = session.result
-        ? await decodeArchiveBlob(session.result.blob, "result image")
-        : null;
+      );
 
       // Now safe to flush the current project and switch to the imported project
       await flushActiveSession();
 
-      // Decode and re-encode imported thumbnail so untrusted bytes are never persisted verbatim;
-      // fall back to generating a fresh thumbnail from the active canvas if missing or undecodable.
-      if (session.thumbnailBlob) {
-        try {
-          const thumbCanvas = await blobToCanvas(session.thumbnailBlob, MAX_SOURCE_PIXELS);
-          session.thumbnailBlob = await createThumbnailBlob(thumbCanvas, 96);
-        } catch {
-          session.thumbnailBlob = undefined;
-        }
-      }
-      if (!session.thumbnailBlob) {
-        const activeCanvas = canvases[Math.max(0, Math.min(session.editStateIdx, canvases.length - 1))];
-        if (activeCanvas) {
-          session.thumbnailBlob = await createThumbnailBlob(activeCanvas, 96);
-        }
-      }
+      session.thumbnailBlob = thumbnailBlob;
 
       await restorePersistedSession(
         session,
-        { canvases, checkpoint, result },
+        { activeCanvas, checkpoint, result },
         `Imported project ${session.document.original.fileName} from ${file.name}.`
       );
       setShowProjectsDrawer(false);
@@ -5206,16 +5375,103 @@ export default function App() {
     if (added.length > 0) {
       const next = [...overlayItemsRef.current, ...added];
       const newestId = added[added.length - 1].id;
-      overlayItemsRef.current = next;
-      setOverlayItems(next);
-      overlaySelectedIdRef.current = newestId;
-      setOverlaySelectedId(newestId);
+      commitOverlayStage(next, newestId);
       setMessage(`Added ${added.length} foreground ${added.length === 1 ? "overlay" : "overlays"}. Drag handles to position, then click Apply Overlay.`);
     }
   }
 
   const addOverlayFilesRef = useRef(addOverlayFiles);
   addOverlayFilesRef.current = addOverlayFiles;
+
+  function syncOverlayHistoryFlags() {
+    setOverlayCanUndo(overlayHistoryIdxRef.current > 0);
+    setOverlayCanRedo(overlayHistoryIdxRef.current < overlayHistoryRef.current.length - 1);
+  }
+
+  function commitOverlayStage(nextItems: OverlayItem[], nextSelectedId: string | null) {
+    overlaySliderDirtyRef.current = false;
+    const snapshot = nextItems.map(item => ({ ...item }));
+    const nextStack = overlayHistoryRef.current.slice(0, overlayHistoryIdxRef.current + 1);
+    nextStack.push(snapshot);
+    if (nextStack.length > 50) nextStack.shift();
+    overlayHistoryRef.current = nextStack;
+    overlayHistoryIdxRef.current = nextStack.length - 1;
+    overlayItemsRef.current = snapshot;
+    setOverlayItems(snapshot);
+    overlaySelectedIdRef.current = nextSelectedId;
+    setOverlaySelectedId(nextSelectedId);
+    syncOverlayHistoryFlags();
+  }
+
+  function commitPendingOverlaySlider() {
+    if (!overlaySliderDirtyRef.current) return;
+    overlaySliderDirtyRef.current = false;
+    commitOverlayStage(overlayItemsRef.current, overlaySelectedIdRef.current);
+  }
+
+  function undoOverlayStage() {
+    if (overlayHistoryIdxRef.current <= 0) return;
+    overlaySliderDirtyRef.current = false;
+    overlayHistoryIdxRef.current -= 1;
+    const snap = (overlayHistoryRef.current[overlayHistoryIdxRef.current] ?? []).map(item => ({ ...item }));
+    overlayItemsRef.current = snap;
+    setOverlayItems(snap);
+    const currentSel = overlaySelectedIdRef.current;
+    const nextSel =
+      currentSel && snap.some(i => i.id === currentSel)
+        ? currentSel
+        : snap.length > 0
+        ? snap[snap.length - 1].id
+        : null;
+    overlaySelectedIdRef.current = nextSel;
+    setOverlaySelectedId(nextSel);
+    syncOverlayHistoryFlags();
+  }
+
+  function redoOverlayStage() {
+    if (overlayHistoryIdxRef.current >= overlayHistoryRef.current.length - 1) return;
+    overlaySliderDirtyRef.current = false;
+    overlayHistoryIdxRef.current += 1;
+    const snap = (overlayHistoryRef.current[overlayHistoryIdxRef.current] ?? []).map(item => ({ ...item }));
+    overlayItemsRef.current = snap;
+    setOverlayItems(snap);
+    const currentSel = overlaySelectedIdRef.current;
+    const nextSel =
+      currentSel && snap.some(i => i.id === currentSel)
+        ? currentSel
+        : snap.length > 0
+        ? snap[snap.length - 1].id
+        : null;
+    overlaySelectedIdRef.current = nextSel;
+    setOverlaySelectedId(nextSel);
+    syncOverlayHistoryFlags();
+  }
+
+  function deleteSelectedOverlay() {
+    const selId = overlaySelectedIdRef.current;
+    if (!selId) return;
+    removeOverlayItem(selId);
+  }
+
+  function nudgeSelectedOverlay(dx: number, dy: number) {
+    const selId = overlaySelectedIdRef.current;
+    if (!selId) return;
+    const target = overlayItemsRef.current.find(i => i.id === selId);
+    if (!target) return;
+    const base = maskCanvas.current ?? docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+    if (!base || base.width <= 0 || base.height <= 0) return;
+    const moved = moveOverlayItem(target, dx, dy, base.width, base.height);
+    if (moved.x === target.x && moved.y === target.y) return;
+    const next = overlayItemsRef.current.map(i => (i.id === selId ? moved : i));
+    commitOverlayStage(next, selId);
+  }
+
+  overlayActionsRef.current = {
+    undoOverlay: undoOverlayStage,
+    redoOverlay: redoOverlayStage,
+    deleteOverlay: deleteSelectedOverlay,
+    nudgeOverlay: nudgeSelectedOverlay
+  };
 
   async function handlePasteOverlayImage() {
     if (busy || !fileName) return;
@@ -5228,41 +5484,44 @@ export default function App() {
     }
   }
 
-  function updateSelectedOverlay(patch: Partial<OverlayItem>) {
+  function updateSelectedOverlay(patch: Partial<OverlayItem>, commit = true) {
     const selId = overlaySelectedIdRef.current;
     if (!selId) return;
     const next = overlayItemsRef.current.map(item =>
       item.id === selId ? { ...item, ...patch } : item
     );
-    overlayItemsRef.current = next;
-    setOverlayItems(next);
+    if (commit) {
+      commitOverlayStage(next, selId);
+    } else {
+      overlayItemsRef.current = next;
+      setOverlayItems(next);
+      overlaySliderDirtyRef.current = true;
+    }
   }
 
   function removeOverlayItem(id: string) {
-    const asset = overlayAssetsRef.current.get(id);
-    if (asset) {
-      releaseCanvas(asset.proxyCanvas);
-      URL.revokeObjectURL(asset.thumbUrl);
-      overlayAssetsRef.current.delete(id);
-    }
     const next = overlayItemsRef.current.filter(i => i.id !== id);
-    overlayItemsRef.current = next;
-    setOverlayItems(next);
-    if (overlaySelectedIdRef.current === id) {
-      const fallback = next.length > 0 ? next[next.length - 1].id : null;
-      overlaySelectedIdRef.current = fallback;
-      setOverlaySelectedId(fallback);
-    }
+    if (next.length === overlayItemsRef.current.length) return;
+    const nextSel =
+      overlaySelectedIdRef.current === id
+        ? next.length > 0
+          ? next[next.length - 1].id
+          : null
+        : overlaySelectedIdRef.current;
+    commitOverlayStage(next, nextSel);
   }
 
   function moveOverlayZOrder(id: string, direction: "up" | "down") {
-    const next = reorderOverlayItem(overlayItemsRef.current, id, direction);
-    overlayItemsRef.current = next;
-    setOverlayItems(next);
+    const prev = overlayItemsRef.current;
+    const next = reorderOverlayItem(prev, id, direction);
+    const changed = next.some((item, idx) => item.id !== prev[idx]?.id);
+    if (!changed) return;
+    commitOverlayStage(next, overlaySelectedIdRef.current);
   }
 
   function cancelOverlayStage() {
     overlayDragRef.current = null;
+    overlaySliderDirtyRef.current = false;
     for (const asset of overlayAssetsRef.current.values()) {
       releaseCanvas(asset.proxyCanvas);
       URL.revokeObjectURL(asset.thumbUrl);
@@ -5272,6 +5531,9 @@ export default function App() {
     setOverlayItems([]);
     overlaySelectedIdRef.current = null;
     setOverlaySelectedId(null);
+    overlayHistoryRef.current = [[]];
+    overlayHistoryIdxRef.current = 0;
+    syncOverlayHistoryFlags();
     if (isDefaultAdj(adj)) {
       clearEditPreviewCanvas();
     }
@@ -5701,33 +5963,12 @@ export default function App() {
           rgba: tctx.getImageData(0, 0, pw, ph).data,
           width: pw,
           height: ph,
-          imageVersion: imgVer
+          imageVersion: imgVer,
+          context: createLensBlurContext(),
+          outputImageData: null
         };
         lensBlurProxyRef.current = proxy;
       }
-
-      const outRgba = lensBlurShowDepthMap
-        ? renderDepthMapPreview(
-            depthSnap.depth,
-            depthSnap.width,
-            depthSnap.height,
-            proxy.width,
-            proxy.height
-          )
-        : renderDepthLensBlur(
-            proxy.rgba,
-            proxy.width,
-            proxy.height,
-            depthSnap.depth,
-            depthSnap.width,
-            depthSnap.height,
-            {
-              aperturePct: lensBlurAperture,
-              focusDepthPct: lensBlurFocusDepth,
-              focusRangePct: lensBlurFocusRange,
-              bokehBoostPct: lensBlurBokehBoost
-            }
-          );
 
       if (currentPreview.width !== proxy.width || currentPreview.height !== proxy.height) {
         currentPreview.width = proxy.width;
@@ -5735,7 +5976,36 @@ export default function App() {
       }
       const pctx = currentPreview.getContext("2d");
       if (!pctx) return;
-      pctx.putImageData(new ImageData(outRgba, proxy.width, proxy.height), 0, 0);
+
+      if (lensBlurShowDepthMap) {
+        const outRgba = renderDepthMapPreview(
+          depthSnap.depth,
+          depthSnap.width,
+          depthSnap.height,
+          proxy.width,
+          proxy.height
+        );
+        pctx.putImageData(new ImageData(outRgba, proxy.width, proxy.height), 0, 0);
+      } else {
+        const outRgba = proxy.context.render(
+          proxy.rgba,
+          proxy.width,
+          proxy.height,
+          depthSnap.depth,
+          depthSnap.width,
+          depthSnap.height,
+          {
+            aperturePct: lensBlurAperture,
+            focusDepthPct: lensBlurFocusDepth,
+            focusRangePct: lensBlurFocusRange,
+            bokehBoostPct: lensBlurBokehBoost
+          }
+        );
+        if (!proxy.outputImageData || proxy.outputImageData.data !== outRgba) {
+          proxy.outputImageData = new ImageData(outRgba, proxy.width, proxy.height);
+        }
+        pctx.putImageData(proxy.outputImageData, 0, 0);
+      }
     });
 
     return () => {
@@ -5763,9 +6033,54 @@ export default function App() {
     if (!mask || mask.width <= 0 || mask.height <= 0) return excluded;
     const mctx = mask.getContext("2d", { willReadFrequently: true });
     if (!mctx) return excluded;
-    const maskRgba = mctx.getImageData(0, 0, mask.width, mask.height).data;
+
+    const rawMaskBounds = maskBoundsRef.current;
+    const maskRegion = rawMaskBounds
+      ? clampRect(rawMaskBounds, mask.width, mask.height)
+      : { x: 0, y: 0, w: mask.width, h: mask.height };
+    if (!maskRegion) {
+      for (const item of detectedFaces) {
+        excluded.add(item.id);
+      }
+      return excluded;
+    }
+
+    const maskX0 = maskRegion.x;
+    const maskY0 = maskRegion.y;
+    const maskX1 = maskRegion.x + maskRegion.w - 1;
+    const maskY1 = maskRegion.y + maskRegion.h - 1;
+
     for (const item of detectedFaces) {
-      if (!faceOverlapsMask(item.face, maskRgba, mask.width, mask.height)) {
+      const srcToAligned = estimateSimilarityTransform(
+        item.face.landmarks,
+        FFHQ_TEMPLATE_512,
+        item.face,
+        FACE_RESTORE_INPUT_SIZE
+      );
+      const faceBounds = computeAlignedFaceBounds(
+        srcToAligned,
+        mask.width,
+        mask.height,
+        FACE_RESTORE_INPUT_SIZE
+      );
+      if (!faceBounds) {
+        excluded.add(item.id);
+        continue;
+      }
+
+      const rx = Math.max(faceBounds.x0, maskX0);
+      const ry = Math.max(faceBounds.y0, maskY0);
+      const rx1 = Math.min(faceBounds.x1, maskX1);
+      const ry1 = Math.min(faceBounds.y1, maskY1);
+      if (rx > rx1 || ry > ry1) {
+        excluded.add(item.id);
+        continue;
+      }
+
+      const rw = rx1 - rx + 1;
+      const rh = ry1 - ry + 1;
+      const maskRgba = mctx.getImageData(rx, ry, rw, rh).data;
+      if (!doesAlignedFaceOverlapMask(srcToAligned, maskRgba, rw, rh, FACE_RESTORE_INPUT_SIZE, rx, ry)) {
         excluded.add(item.id);
       }
     }
@@ -7729,19 +8044,28 @@ export default function App() {
       paintOverlay(null);
     } else if (!canPaintCutout && (tool === "box" || tool === "lasso")) {
       paintOverlay(null);
-    } else if (!canPaintCutout && (tool === "clone" || tool === "heal")) {
+    } else if (!canPaintCutout && isRetouchEditorTool(tool)) {
       const active = retouchActiveRef.current;
       retouchActiveRef.current = null;
       if (active && imageCanvas.current) {
         restoreRetouchRegion(imageCanvas.current, active.committedCanvas, active.strokeBounds);
       }
-      renderRetouchOverlay();
+      if (tool === "clone" || tool === "heal") {
+        renderRetouchOverlay();
+      }
     }
   };
 
-  const isRetouchTool = workspace === "restore" && (tool === "clone" || tool === "heal");
+  const isSourceRetouchTool = workspace === "restore" && (tool === "clone" || tool === "heal");
+  const isTonalRetouchTool = workspace === "restore" && isTonalBrushTool(tool);
+  const isRetouchTool = isSourceRetouchTool || isTonalRetouchTool;
   const activeRetouchSettings = tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
-  const activeBrushSize = tool === "clone" || tool === "heal" ? activeRetouchSettings.brush : brush;
+  const activeBrushSize =
+    tool === "clone" || tool === "heal"
+      ? activeRetouchSettings.brush
+      : isTonalBrushTool(tool)
+        ? tonalSettings[tool].brush
+        : brush;
 
   const renderRetouchOverlay = useCallback(
     (targetPt?: Point | null) => {
@@ -9014,6 +9338,78 @@ export default function App() {
       return;
     }
 
+    if (!canPaintCutout && !canEditMask && canPaint && isTonalBrushTool(tool)) {
+      const base = imageCanvas.current;
+      if (!base) return;
+      const bctx = base.getContext("2d");
+      if (!bctx) return;
+
+      const w = base.width;
+      const h = base.height;
+      if (w <= 0 || h <= 0) return;
+
+      let committedCanvas = getCommittedCanvas();
+      if (!committedCanvas || committedCanvas === base) {
+        const clone = document.createElement("canvas");
+        clone.width = w;
+        clone.height = h;
+        clone.getContext("2d")!.drawImage(base, 0, 0);
+        committedCanvas = clone;
+      }
+      const committedCtx = committedCanvas.getContext("2d", { willReadFrequently: true });
+      if (!committedCtx) return;
+
+      clearActiveSeed();
+      drawingRef.current = true;
+      strokeStartTimeRef.current = performance.now();
+      activeDrawingPointerIdRef.current = e.pointerId;
+      e.currentTarget.setPointerCapture(e.pointerId);
+
+      const tileCache = new RetouchTileCache(w, h, createCanvasTileReader(committedCtx));
+      const dirty =
+        tool === "sponge"
+          ? applyTonalDabToTileCache(tileCache, {
+              tool: "sponge",
+              dstX: p.x,
+              dstY: p.y,
+              radius: Math.max(0.5, tonalSettings.sponge.brush / 2),
+              hardness: tonalSettings.sponge.hardness,
+              strength: tonalSettings.sponge.flow,
+              spongeMode: tonalSettings.sponge.mode,
+              vibrance: tonalSettings.sponge.vibrance
+            })
+          : applyTonalDabToTileCache(tileCache, {
+              tool,
+              dstX: p.x,
+              dstY: p.y,
+              radius: Math.max(0.5, tonalSettings[tool].brush / 2),
+              hardness: tonalSettings[tool].hardness,
+              strength: tonalSettings[tool].exposure,
+              range: tonalSettings[tool].range,
+              protectTones: tonalSettings[tool].protectTones
+            });
+
+      if (dirty) {
+        const patch = new ImageData(dirty.w, dirty.h);
+        tileCache.readWorkingRect(dirty, patch.data);
+        bctx.putImageData(patch, dirty.x, dirty.y);
+      }
+
+      retouchActiveRef.current = {
+        tool,
+        width: w,
+        height: h,
+        offsetX: 0,
+        offsetY: 0,
+        committedCanvas,
+        tileCache,
+        strokeBounds: dirty,
+        lastPt: p,
+        docId: docIdRef.current
+      };
+      return;
+    }
+
     clearActiveSeed();
     drawingRef.current = true;
     strokeStartTimeRef.current = performance.now();
@@ -9137,7 +9533,8 @@ export default function App() {
       const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
       const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
       const isEraser = editMaskTool === "eraser";
-      drawDab(bctx, p.x, p.y, editMaskBrushSize / 2, isEraser, brushHardness, 100);
+      const brushFlow = Math.max(1, Math.min(100, Math.round(editMaskFlow)));
+      drawDab(bctx, p.x, p.y, editMaskBrushSize / 2, isEraser, brushHardness, brushFlow);
       const r = Math.ceil(editMaskBrushSize / 2) + 2;
       const dirty = clampRect({ x: p.x - r, y: p.y - r, w: r * 2, h: r * 2 }, cw, ch);
       if (!isEraser && dirty) {
@@ -9159,7 +9556,7 @@ export default function App() {
           const pbctx = proxies.proxyBase.getContext("2d", { willReadFrequently: true })!;
           const pp = scalePointToProxy(p, cw, ch, pw, ph);
           const pr = Math.max(0.5, scaleRadiusToProxy(editMaskBrushSize / 2, cw, ch, pw, ph));
-          drawDab(pbctx, pp.x, pp.y, pr, isEraser, brushHardness, 100);
+          drawDab(pbctx, pp.x, pp.y, pr, isEraser, brushHardness, brushFlow);
         }
         editMaskFullResDirtyRef.current = true;
         const poctx = proxies.proxyOut.getContext("2d", { willReadFrequently: true })!;
@@ -9525,6 +9922,55 @@ export default function App() {
       return;
     }
 
+    if (!canPaintCutout && !canEditMask && isTonalBrushTool(tool)) {
+      const active = retouchActiveRef.current;
+      const base = imageCanvas.current;
+      if (!active || !base || !isTonalBrushTool(active.tool)) return;
+      const prev = active.lastPt;
+      const dx = p.x - prev.x;
+      const dy = p.y - prev.y;
+      if (dx * dx + dy * dy < 2) return;
+
+      const dirty =
+        active.tool === "sponge"
+          ? applyTonalStrokeSegmentToTileCache(active.tileCache, {
+              tool: "sponge",
+              x0: prev.x,
+              y0: prev.y,
+              x1: p.x,
+              y1: p.y,
+              brushDiameter: tonalSettings.sponge.brush,
+              hardness: tonalSettings.sponge.hardness,
+              strength: tonalSettings.sponge.flow,
+              spongeMode: tonalSettings.sponge.mode,
+              vibrance: tonalSettings.sponge.vibrance
+            })
+          : applyTonalStrokeSegmentToTileCache(active.tileCache, {
+              tool: active.tool,
+              x0: prev.x,
+              y0: prev.y,
+              x1: p.x,
+              y1: p.y,
+              brushDiameter: tonalSettings[active.tool].brush,
+              hardness: tonalSettings[active.tool].hardness,
+              strength: tonalSettings[active.tool].exposure,
+              range: tonalSettings[active.tool].range,
+              protectTones: tonalSettings[active.tool].protectTones
+            });
+
+      active.lastPt = p;
+      if (dirty) {
+        active.strokeBounds = mergeBounds(active.strokeBounds, dirty);
+        const bctx = base.getContext("2d");
+        if (bctx) {
+          const patch = new ImageData(dirty.w, dirty.h);
+          active.tileCache.readWorkingRect(dirty, patch.data);
+          bctx.putImageData(patch, dirty.x, dirty.y);
+        }
+      }
+      return;
+    }
+
     if (canTransformCutout) {
       const drag = cutoutTransformDragRef.current;
       if (!drag) return;
@@ -9751,7 +10197,8 @@ export default function App() {
       const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
       const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
       const isEraser = editMaskTool === "eraser";
-      drawStrokePath(bctx, [prev, p], editMaskBrushSize, isEraser, brushHardness, 100);
+      const brushFlow = Math.max(1, Math.min(100, Math.round(editMaskFlow)));
+      drawStrokePath(bctx, [prev, p], editMaskBrushSize, isEraser, brushHardness, brushFlow, true);
       const pad = Math.ceil(editMaskBrushSize / 2) + 2;
       const dirty = clampRect(
         {
@@ -9783,7 +10230,7 @@ export default function App() {
           const pPrev = scalePointToProxy(prev, cw, ch, pw, ph);
           const pCur = scalePointToProxy(p, cw, ch, pw, ph);
           const pBrush = Math.max(1, scaleRadiusToProxy(editMaskBrushSize, cw, ch, pw, ph));
-          drawStrokePath(pbctx, [pPrev, pCur], pBrush, isEraser, brushHardness, 100);
+          drawStrokePath(pbctx, [pPrev, pCur], pBrush, isEraser, brushHardness, brushFlow, true);
         }
       }
       editMaskFullResDirtyRef.current = true;
@@ -9870,7 +10317,7 @@ export default function App() {
       if (drag.mode === "move") {
         updated = moveOverlayItem(drag.origItem, p.x - drag.startPoint.x, p.y - drag.startPoint.y, cw, ch);
       } else if (drag.mode === "rotate") {
-        updated = rotateOverlayItem(drag.origItem, drag.startPoint, p);
+        updated = rotateOverlayItem(drag.origItem, drag.startPoint, p, e.shiftKey);
       } else {
         updated = resizeOverlayItem(drag.origItem, drag.handle, p, cw, ch);
       }
@@ -10017,6 +10464,10 @@ export default function App() {
       return;
     }
     if (!drawingRef.current || !maskCanvas.current) return;
+    if (e.type === "pointercancel" && retouchActiveRef.current) {
+      cancelAccidentalStrokeRef.current();
+      return;
+    }
     drawingRef.current = false;
     const p = pointerPosition(e);
 
@@ -10119,12 +10570,13 @@ export default function App() {
       editMaskStrokePtsRef.current = [];
       if (pts.length > 0 && canvases) {
         const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
+        const brushFlow = Math.max(1, Math.min(100, Math.round(editMaskFlow)));
         pushEditMaskCommand({
           kind: "stroke",
           eraser: editMaskTool === "eraser",
           brush: editMaskBrushSize,
           hardness: brushHardness,
-          opacity: 100,
+          opacity: brushFlow,
           points: pts
         });
         if (editMaskTool === "eraser") {
@@ -10193,7 +10645,20 @@ export default function App() {
       const drag = overlayDragRef.current;
       overlayDragRef.current = null;
       if (!drag) return;
-      setOverlayItems([...overlayItemsRef.current]);
+      const finalItem = overlayItemsRef.current.find(i => i.id === drag.id);
+      const changed = Boolean(
+        finalItem &&
+          (finalItem.x !== drag.origItem.x ||
+            finalItem.y !== drag.origItem.y ||
+            finalItem.width !== drag.origItem.width ||
+            finalItem.height !== drag.origItem.height ||
+            finalItem.rotationDeg !== drag.origItem.rotationDeg)
+      );
+      if (changed) {
+        commitOverlayStage(overlayItemsRef.current, drag.id);
+      } else {
+        setOverlayItems([...overlayItemsRef.current]);
+      }
       setOverlayCursor("default");
       return;
     }
@@ -10250,11 +10715,13 @@ export default function App() {
       return;
     }
 
-    if (!canPaintCutout && (tool === "clone" || tool === "heal")) {
+    if (!canPaintCutout && isRetouchEditorTool(tool)) {
       const active = retouchActiveRef.current;
       retouchActiveRef.current = null;
       if (!active || !active.strokeBounds) {
-        renderRetouchOverlay(p);
+        if (tool === "clone" || tool === "heal") {
+          renderRetouchOverlay(p);
+        }
         return;
       }
 
@@ -10280,6 +10747,26 @@ export default function App() {
           setMessage("Committed Clone Stamp stroke to Edit History.");
         }
         renderRetouchOverlay(p);
+        return;
+      }
+
+      if (isTonalBrushTool(active.tool)) {
+        if (imageCanvas.current) {
+          const opLabel =
+            active.tool === "dodge"
+              ? "Dodge Brush"
+              : active.tool === "burn"
+                ? "Burn Brush"
+                : "Sponge Brush";
+          pushDocumentState(
+            imageCanvas.current,
+            { id: String(Date.now()), kind: "retouch", label: opLabel, tool: active.tool },
+            currentCrop,
+            existingMaskCopy,
+            { preserveViewport: true }
+          );
+          setMessage(`Committed ${opLabel} stroke to Edit History.`);
+        }
         return;
       }
 
@@ -10421,14 +10908,43 @@ export default function App() {
     setMessage(`Cropped to ${cropRect.w.toLocaleString()} × ${cropRect.h.toLocaleString()} px.`);
   }
 
-  function resetCrop() {
-    if (docStatesRef.current.length === 0) return;
-    saveActiveMaskHistory();
+  async function resetCrop() {
+    if (busy || docStatesRef.current.length === 0) return;
     const preCropIdx = findPreCropStateIndex(docStatesRef.current, docStateIdxRef.current);
     if (preCropIdx < 0) return;
     const preCropState = docStatesRef.current[preCropIdx];
+    if (!preCropState) return;
+
+    const navEpoch = invalidateHistoryNav(historyNavRef.current);
+    const navDocId = docIdRef.current;
+
+    let preCropCanvas = preCropState.canvas;
+    if (!preCropCanvas) {
+      try {
+        preCropCanvas = await hydrateDocEditState(preCropState, blobToCanvas, MAX_SOURCE_PIXELS);
+      } catch (err) {
+        if (navEpoch === historyNavRef.current.epoch && navDocId === docIdRef.current) {
+          setStatus("error");
+          setMessage(
+            err instanceof ImagePixelLimitError
+              ? err.message
+              : "Could not decode pre-crop image state; its stored image data may be corrupted."
+          );
+        }
+        return;
+      }
+      if (
+        navEpoch !== historyNavRef.current.epoch ||
+        navDocId !== docIdRef.current ||
+        docStatesRef.current[preCropIdx] !== preCropState
+      ) {
+        return;
+      }
+    }
+
+    saveActiveMaskHistory();
     pushDocumentState(
-      preCropState.canvas,
+      preCropCanvas,
       { id: String(Date.now()), kind: "restore", label: "Reset crop", regions: 0 },
       preCropState.crop
     );
@@ -10464,7 +10980,8 @@ export default function App() {
       workspace === "expand" &&
         committed &&
         base &&
-        (base.width !== committed.canvas.width || base.height !== committed.canvas.height)
+        (base.width !== (committed.canvas?.width ?? committed.width) ||
+          base.height !== (committed.canvas?.height ?? committed.height))
     );
     return inspectWorkspaceDraft({
       workspace,
@@ -10485,7 +11002,9 @@ export default function App() {
       canApplyRedactDraft: redactRegions.some(r => r.active),
       overlayCount: overlayItems.length,
       hasSegmentDraft: segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current),
-      canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy
+      canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy,
+      hasColorAdjustments: !isDefaultAdj(adj),
+      modifiedAdjustmentCount: changedAdjCount
     });
   }
 
@@ -10505,8 +11024,12 @@ export default function App() {
 
   function handleDiscardAndSwitch() {
     if (!pendingSwitch) return;
-    const { targetTab } = pendingSwitch;
+    const { targetTab, draft } = pendingSwitch;
     setPendingSwitch(null);
+    if (draft.kind === "color") {
+      setAdj(DEFAULT_ADJUSTMENTS);
+      setEditShowBefore(false);
+    }
     switchWorkspace(targetTab);
   }
 
@@ -10530,6 +11053,10 @@ export default function App() {
       void applyOverlays();
     } else if (draft.kind === "segment") {
       applySegmentMask();
+    } else if (draft.kind === "color") {
+      if (!applyAdjustments()) {
+        return;
+      }
     }
     switchWorkspace(targetTab, { skipDraftCleanup: true });
   }
@@ -10554,13 +11081,18 @@ export default function App() {
         const base = imageCanvas.current;
         const hasOutpaintDraft =
           expandLeft + expandRight + expandTop + expandBottom > 0 ||
-          Boolean(committed && base && (base.width !== committed.canvas.width || base.height !== committed.canvas.height));
+          Boolean(
+            committed &&
+              base &&
+              (base.width !== (committed.canvas?.width ?? committed.width) ||
+                base.height !== (committed.canvas?.height ?? committed.height))
+          );
         if (hasOutpaintDraft) {
           setExpandLeft(0);
           setExpandRight(0);
           setExpandTop(0);
           setExpandBottom(0);
-          if (committed) {
+          if (committed?.canvas) {
             loadWorkingCanvas(committed.canvas, committed.crop);
           }
         }
@@ -10619,18 +11151,14 @@ export default function App() {
       setStatus("idle");
     }
     setMessage(
-      getWorkspaceReadyMessage(nextTab, Boolean(fileName), Boolean(fileName) && !isDefaultAdj(adj))
+      getWorkspaceReadyMessage(nextTab, Boolean(fileName), Boolean(fileName) && !isDefaultAdj(adj)),
+      { showToast: false }
     );
     if (docRef.current) scheduleAutosave(400);
   }
 
   function switchWorkspace(nextTab: WorkspaceTab, options?: { skipDraftCleanup?: boolean }) {
     if (nextTab === workspace) return;
-
-    if (workspace === "edit" && nextTab !== "edit" && fileName && !isDefaultAdj(adj)) {
-      setPendingWorkspaceTab(nextTab);
-      return;
-    }
 
     performWorkspaceSwitch(nextTab, options);
   }
@@ -11075,7 +11603,7 @@ export default function App() {
 
   function handleAutoTone() {
     const state = docStatesRef.current[docStateIdxRef.current];
-    if (!state) return;
+    if (!state?.canvas) return;
     const stage = stageRef.current;
     const { width, height } = computePreviewProxyDimensions(
       state.canvas.width,
@@ -11105,7 +11633,7 @@ export default function App() {
 
   function applyAdjustments(): boolean {
     const state = docStatesRef.current[docStateIdxRef.current];
-    if (!state) return false;
+    if (!state?.canvas) return false;
     flushPendingEditMaskFullResCommit();
     cancelPreviewFrame();
     clearEditPreviewCanvas();
@@ -11189,10 +11717,14 @@ export default function App() {
         URL.revokeObjectURL(asset.thumbUrl);
       }
       overlayAssetsRef.current.clear();
+      overlaySliderDirtyRef.current = false;
       overlayItemsRef.current = [];
       setOverlayItems([]);
       overlaySelectedIdRef.current = null;
       setOverlaySelectedId(null);
+      overlayHistoryRef.current = [[]];
+      overlayHistoryIdxRef.current = 0;
+      syncOverlayHistoryFlags();
       const overlay = overlayCanvas.current;
       if (overlay) {
         overlay.getContext("2d")?.clearRect(0, 0, overlay.width, overlay.height);
@@ -11332,7 +11864,7 @@ export default function App() {
   const previewOutpaint = useCallback(
     (l: number, r: number, t: number, b: number): boolean => {
       const state = docStatesRef.current[docStateIdxRef.current];
-      if (!state) return false;
+      if (!state?.canvas) return false;
       const src = state.canvas;
       const left = Math.max(0, Math.round(Number.isFinite(l) ? l : 0));
       const right = Math.max(0, Math.round(Number.isFinite(r) ? r : 0));
@@ -11362,7 +11894,7 @@ export default function App() {
 
   function updateOutpaintBorderInput(side: keyof OutpaintBorders, rawValue: number) {
     const state = docStatesRef.current[docStateIdxRef.current];
-    if (!state) return;
+    if (!state?.canvas) return;
     const src = state.canvas;
     const requested = Math.max(0, Math.round(Number.isFinite(rawValue) ? rawValue : 0));
     const next: OutpaintBorders = {
@@ -11401,7 +11933,7 @@ export default function App() {
 
   function applyOutpaintRatio(targetRatio: number, label: string) {
     const state = docStatesRef.current[docStateIdxRef.current];
-    if (!state) return;
+    if (!state?.canvas) return;
     const src = state.canvas;
     const curRatio = src.width / Math.max(1, src.height);
     let addW = 0;
@@ -11427,7 +11959,7 @@ export default function App() {
 
   function applyUniformExpand(px: number) {
     const state = docStatesRef.current[docStateIdxRef.current];
-    if (state) {
+    if (state?.canvas) {
       const src = state.canvas;
       if ((src.width + px * 2) * (src.height + px * 2) > MAX_SOURCE_PIXELS) {
         setStatus("error");
@@ -11463,7 +11995,7 @@ export default function App() {
       return;
     }
     const state = docStatesRef.current[docStateIdxRef.current];
-    if (!state) return;
+    if (!state?.canvas) return;
     const src = state.canvas;
     const startBorders: OutpaintBorders = {
       left: expandLeft,
@@ -11917,6 +12449,57 @@ export default function App() {
     });
   }
 
+  async function encodeSegmentCanvas(params: {
+    base: HTMLCanvasElement;
+    ortPath: string;
+    activeEngine: Engine;
+    imageVersion: number;
+    runEpoch: number;
+    statusMessage: string;
+  }): Promise<boolean> {
+    const { base, ortPath, activeEngine, imageVersion, runEpoch, statusMessage } = params;
+    setMessage(statusMessage);
+    const bctx = base.getContext("2d", { willReadFrequently: true })!;
+    const imgData = bctx.getImageData(0, 0, base.width, base.height);
+    const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
+    await runSegmentEncodeTask(
+      {
+        type: "segmentEncode",
+        ortPath,
+        engine: activeEngine,
+        imageVersion,
+        width: base.width,
+        height: base.height,
+        imageRgba: rgbaCopy
+      },
+      [rgbaCopy]
+    );
+    if (cancelEpochRef.current !== runEpoch || sourceImageVersionRef.current !== imageVersion) {
+      return false;
+    }
+    segmentEmbeddingVersionRef.current = imageVersion;
+    setSegmentEmbeddingCached(true);
+    setModelCacheRefreshToken(t => t + 1);
+    return true;
+  }
+
+  function reportSegmentError(
+    err: unknown,
+    activeEngine: Engine,
+    defaultModelKey: ModelKey
+  ) {
+    const resolved = resolveInferenceError(err, {
+      handleAbort: false,
+      operation: "segment",
+      defaultEngine: activeEngine,
+      defaultModelKey,
+      formatFailureMessage: detail => detail
+    });
+    setStatus("error");
+    setMessage(resolved.message);
+    setInferenceError(resolved.inferenceError);
+  }
+
   async function ensureSegmentEncoded(overrides?: { engine?: Engine }) {
     const base = imageCanvas.current;
     if (!base || base.width <= 0 || base.height <= 0 || busyRef.current) return;
@@ -11932,26 +12515,15 @@ export default function App() {
     const ortPath = new URL("ort/", window.location.href).href;
 
     try {
-      setMessage("Preparing Object Select (encoding image)…");
-      const bctx = base.getContext("2d", { willReadFrequently: true })!;
-      const imgData = bctx.getImageData(0, 0, base.width, base.height);
-      const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
-      await runSegmentEncodeTask(
-        {
-          type: "segmentEncode",
-          ortPath,
-          engine: activeEngine,
-          imageVersion,
-          width: base.width,
-          height: base.height,
-          imageRgba: rgbaCopy
-        },
-        [rgbaCopy]
-      );
-      if (cancelEpochRef.current !== runEpoch || sourceImageVersionRef.current !== imageVersion) return;
-      segmentEmbeddingVersionRef.current = imageVersion;
-      setSegmentEmbeddingCached(true);
-      setModelCacheRefreshToken(t => t + 1);
+      const encoded = await encodeSegmentCanvas({
+        base,
+        ortPath,
+        activeEngine,
+        imageVersion,
+        runEpoch,
+        statusMessage: "Preparing Object Select (encoding image)…"
+      });
+      if (!encoded) return;
       setStatus("ready");
       setMessage("Object Select ready · Hover over an object to preview, click to select.");
     } catch (err) {
@@ -11959,19 +12531,7 @@ export default function App() {
         setStatus("ready");
         return;
       }
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      const errCode = err instanceof WorkerInferenceError ? err.code : "inference_error";
-      const errEngine = err instanceof WorkerInferenceError && err.engine ? err.engine : activeEngine;
-      const errModelKey = err instanceof WorkerInferenceError && err.modelKey ? err.modelKey : "samEncoder";
-      setStatus("error");
-      setMessage(rawMessage);
-      setInferenceError({
-        code: errCode,
-        operation: "segment",
-        modelKey: errModelKey,
-        engine: errEngine,
-        rawMessage
-      });
+      reportSegmentError(err, activeEngine, "samEncoder");
     } finally {
       setBusy(false);
       setProgress(null);
@@ -12088,26 +12648,15 @@ export default function App() {
     try {
       if (segmentEmbeddingVersionRef.current !== imageVersion) {
         activeModelKey = "samEncoder";
-        setMessage("Encoding local SAM image embedding…");
-        const bctx = base.getContext("2d", { willReadFrequently: true })!;
-        const imgData = bctx.getImageData(0, 0, base.width, base.height);
-        const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
-        await runSegmentEncodeTask(
-          {
-            type: "segmentEncode",
-            ortPath,
-            engine: activeEngine,
-            imageVersion,
-            width: base.width,
-            height: base.height,
-            imageRgba: rgbaCopy
-          },
-          [rgbaCopy]
-        );
-        if (cancelEpochRef.current !== runEpoch || sourceImageVersionRef.current !== imageVersion) return;
-        segmentEmbeddingVersionRef.current = imageVersion;
-        setSegmentEmbeddingCached(true);
-        setModelCacheRefreshToken(t => t + 1);
+        const encoded = await encodeSegmentCanvas({
+          base,
+          ortPath,
+          activeEngine,
+          imageVersion,
+          runEpoch,
+          statusMessage: "Encoding local SAM image embedding…"
+        });
+        if (!encoded) return;
       }
 
       activeModelKey = "samDecoder";
@@ -12143,19 +12692,7 @@ export default function App() {
       setSegmentPoints(prevPoints);
       segmentPreviewPatchRef.current = prevPatch;
       setSegmentPreviewPatch(prevPatch);
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      const errCode = err instanceof WorkerInferenceError ? err.code : "inference_error";
-      const errEngine = err instanceof WorkerInferenceError && err.engine ? err.engine : activeEngine;
-      const errModelKey = err instanceof WorkerInferenceError && err.modelKey ? err.modelKey : activeModelKey;
-      setStatus("error");
-      setMessage(rawMessage);
-      setInferenceError({
-        code: errCode,
-        operation: "segment",
-        modelKey: errModelKey,
-        engine: errEngine,
-        rawMessage
-      });
+      reportSegmentError(err, activeEngine, activeModelKey);
     } finally {
       setBusy(false);
       setProgress(null);
@@ -12217,13 +12754,29 @@ export default function App() {
     );
   }
 
-  async function addBatchFiles(fileList: FileList | File[], extraSkippedCount = 0) {
+  async function addBatchFiles(
+    fileList: FileList | readonly File[],
+    extraSkippedCount = 0,
+    options?: { fromDirectory?: boolean; truncated?: boolean; source?: "drop" | "picker" }
+  ) {
+    if (batchRunningRef.current || batchRunning) {
+      setMessage("A batch job is currently running. Stop it before adding new files.");
+      return;
+    }
     const rawFiles = Array.from(fileList);
     const incoming = rawFiles.filter(isSupportedImageFile);
     const skippedCount = rawFiles.length - incoming.length + extraSkippedCount;
     if (incoming.length === 0) {
       setStatus("error");
-      setMessage("Please choose supported image files (PNG, JPG, WebP, BMP, RAW, TIFF, or SVG).");
+      if (options?.fromDirectory) {
+        setMessage(
+          options.source === "picker"
+            ? "No supported images were found in the selected folder (PNG, JPG, WebP, BMP, RAW, TIFF, or SVG)."
+            : "No supported images were found in the dropped folder (PNG, JPG, WebP, BMP, RAW, TIFF, or SVG)."
+        );
+      } else {
+        setMessage("Please choose supported image files (PNG, JPG, WebP, BMP, RAW, TIFF, or SVG).");
+      }
       return;
     }
 
@@ -12269,13 +12822,22 @@ export default function App() {
       skippedCount > 0
         ? ` (skipped ${skippedCount} unsupported ${skippedCount === 1 ? "file" : "files"})`
         : "";
-    setMessage(`Added ${entries.length} ${entries.length === 1 ? "image" : "images"} to batch queue${skippedNote}.`);
+    const truncatedNote = options?.truncated
+      ? ` · Folder scan capped at ${MAX_DROP_FILES} files`
+      : "";
+    setMessage(
+      `Added ${entries.length} ${entries.length === 1 ? "image" : "images"} to batch queue${skippedNote}${truncatedNote}.`
+    );
   }
 
-  function handleDroppedFiles(fileList: FileList | readonly File[] | null | undefined) {
+  function handleDroppedFiles(
+    fileList: FileList | readonly File[] | null | undefined,
+    options?: { fromDirectory?: boolean; truncated?: boolean }
+  ) {
     const route = routeDroppedFiles(fileList, {
       busy: busyRef.current || busy,
-      batchRunning: batchRunningRef.current || batchRunning
+      batchRunning: batchRunningRef.current || batchRunning,
+      fromDirectory: options?.fromDirectory
     });
     if (route.action === "ignore") return;
     if (route.action === "blocked") {
@@ -12292,7 +12854,11 @@ export default function App() {
       return;
     }
     switchWorkspace("batch");
-    void addBatchFiles(route.files, route.skippedCount);
+    void addBatchFiles(route.files, route.skippedCount, {
+      fromDirectory: options?.fromDirectory,
+      truncated: options?.truncated,
+      source: "drop"
+    });
   }
   handleDroppedFilesRef.current = handleDroppedFiles;
 
@@ -14111,7 +14677,22 @@ export default function App() {
     if (!tip) return;
     setDiscardedBranchTip(null);
     const defaultName = tip.op?.label ? `Branch · ${tip.op.label}` : `Saved branch (${tip.redoCount} steps)`;
-    await createSnapshotFromCanvas(tip.canvas, {
+    let tipCanvas = tip.canvas;
+    if (!tipCanvas && tip.blob) {
+      try {
+        tipCanvas = await blobToCanvas(tip.blob, MAX_SOURCE_PIXELS);
+      } catch (err) {
+        setStatus("error");
+        setMessage(
+          err instanceof ImagePixelLimitError
+            ? err.message
+            : "Could not decode discarded branch image; its stored image data may be corrupted."
+        );
+        return;
+      }
+    }
+    if (!tipCanvas) return;
+    await createSnapshotFromCanvas(tipCanvas, {
       name: defaultName,
       pinned: true,
       crop: tip.crop,
@@ -14300,6 +14881,7 @@ export default function App() {
     }
     disposePreviewContext();
     disposeCutoutPreviewContext();
+    invalidateHistoryNav(historyNavRef.current);
     docRef.current = null;
     docStatesRef.current = [];
     docStateIdxRef.current = -1;
@@ -14468,7 +15050,7 @@ export default function App() {
     }
     if (messageState.seq === lastToastSeqRef.current) return;
     lastToastSeqRef.current = messageState.seq;
-    if (shouldShowStatusToast(messageState.text, false)) {
+    if (shouldShowStatusToast(messageState.text, false, messageState.showToast)) {
       setStatusToast({
         id: messageState.seq,
         message: messageState.text,
@@ -14700,7 +15282,7 @@ export default function App() {
           <div className="shortcuts-row">
             <span>
               <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
-                {formatShortcutBarCombo("O / W / B / E / M / L / C / H / D / S / J", singleKeyShortcutMode)}
+                {formatShortcutBarCombo("O / W / B / E / M / L / C / H / D / S / J / G / U / P", singleKeyShortcutMode)}
               </b>{" "}
               Switch tools
             </span>
@@ -14769,6 +15351,7 @@ export default function App() {
           {workspace === "batch" ? (
             <div className="file-control">
               <button className="primary" onClick={() => batchFileRef.current?.click()} disabled={batchRunning}>＋ Add images</button>
+              <button className="subtle" onClick={() => batchFolderRef.current?.click()} disabled={batchRunning}>Add folder</button>
               <input
                 ref={batchFileRef}
                 type="file"
@@ -14778,6 +15361,22 @@ export default function App() {
                 onChange={e => {
                   if (e.target.files && e.target.files.length > 0) {
                     void addBatchFiles(e.target.files);
+                  }
+                  e.target.value = "";
+                }}
+              />
+              <input
+                ref={batchFolderRef}
+                type="file"
+                multiple
+                webkitdirectory=""
+                hidden
+                onChange={e => {
+                  if (e.target.files && e.target.files.length > 0) {
+                    void addBatchFiles(e.target.files, 0, {
+                      fromDirectory: true,
+                      source: "picker"
+                    });
                   }
                   e.target.value = "";
                 }}
@@ -15406,7 +16005,7 @@ export default function App() {
             zipping={batchZipping}
             progressPct={batchTelemetry?.progressPct ?? null}
             etaLabel={formatBatchEta(batchTelemetry?.etaMs ?? null)}
-            onAddFiles={files => { void addBatchFiles(files); }}
+            onAddFiles={(files, options) => { void addBatchFiles(files, 0, options); }}
             onToggleItemIncluded={toggleBatchItemIncluded}
             onSetItemsIncluded={setBatchItemsIncluded}
             onRemoveSelected={removeSelectedBatchItems}
@@ -15430,6 +16029,7 @@ export default function App() {
             onCancelBatch={cancelBatch}
             onDownloadZip={() => { void downloadBatchZip(); }}
             onOpenFilePicker={() => batchFileRef.current?.click()}
+            onOpenFolderPicker={() => batchFolderRef.current?.click()}
           />
         )}
 
@@ -15594,7 +16194,7 @@ export default function App() {
                   {dimensions && (
                     <span>
                       {canOutpaint && outpaintDraftBorders && docStatesRef.current[docStateIdxRef.current]
-                        ? `${(docStatesRef.current[docStateIdxRef.current].canvas.width + outpaintDraftBorders.left + outpaintDraftBorders.right).toLocaleString()} × ${(docStatesRef.current[docStateIdxRef.current].canvas.height + outpaintDraftBorders.top + outpaintDraftBorders.bottom).toLocaleString()}`
+                        ? `${((docStatesRef.current[docStateIdxRef.current].canvas?.width ?? docStatesRef.current[docStateIdxRef.current].width) + outpaintDraftBorders.left + outpaintDraftBorders.right).toLocaleString()} × ${((docStatesRef.current[docStateIdxRef.current].canvas?.height ?? docStatesRef.current[docStateIdxRef.current].height) + outpaintDraftBorders.top + outpaintDraftBorders.bottom).toLocaleString()}`
                         : workspace === "cutout" && cutoutActive && !showResult
                           ? `${getActiveCutoutCanvasDimensions().w.toLocaleString()} × ${getActiveCutoutCanvasDimensions().h.toLocaleString()}`
                           : dimensions}
@@ -15630,7 +16230,12 @@ export default function App() {
                   e.preventDefault();
                   stageDragDepthRef.current = 0;
                   setStageDragOver(false);
-                  handleDroppedFiles(e.dataTransfer.files);
+                  void extractDroppedFiles(e.dataTransfer).then(result => {
+                    handleDroppedFiles(result.files, {
+                      fromDirectory: result.fromDirectory,
+                      truncated: result.truncated
+                    });
+                  });
                 }}
               >
                 <div
@@ -15660,7 +16265,7 @@ export default function App() {
                   <canvas
                     ref={overlayCanvas}
                     className={`overlay-canvas ${
-                      (eyedropperTarget || (isRetouchTool && (pickingRetouchSource || altDown))) && !spaceDown
+                      (eyedropperTarget || (isSourceRetouchTool && (pickingRetouchSource || altDown))) && !spaceDown
                         ? "eyedropper"
                         : spaceDown || isHandPan || (!canPaint && !canInteractiveEdit && !canOutpaint && !canGeometry && !canTransformCutout && !isLensBlurOverlayActive)
                           ? "panning"
@@ -15729,7 +16334,7 @@ export default function App() {
                     onPointerLeave={() => {
                       handleOverlayPointerLeave();
                       if (canCrop && !drawingRef.current) setCropCursor("crosshair");
-                      if (isRetouchTool && !drawingRef.current) {
+                      if (isSourceRetouchTool && !drawingRef.current) {
                         retouchHoverPtRef.current = null;
                         renderRetouchOverlay(null);
                       }
@@ -15748,8 +16353,8 @@ export default function App() {
                   {canOutpaint && (() => {
                     const committed = docStatesRef.current[docStateIdxRef.current];
                     if (!committed) return null;
-                    const srcW = committed.canvas.width;
-                    const srcH = committed.canvas.height;
+                    const srcW = committed.canvas?.width ?? committed.width;
+                    const srcH = committed.canvas?.height ?? committed.height;
                     const baseBorders: OutpaintBorders = {
                       left: expandLeft,
                       right: expandRight,
@@ -16400,6 +17005,201 @@ export default function App() {
                       </div>
                     )}
                   </div>
+                ) : tool === "dodge" || tool === "burn" ? (
+                  <div className="insp-section">
+                    <div className="insp-title">{tool === "dodge" ? "Dodge Brush Options" : "Burn Brush Options"}</div>
+                    {(() => {
+                      const brushHint = formatCharacterShortcutHint("[ / ]", singleKeyShortcutMode);
+                      const activeTonal = tonalSettings[tool];
+                      return (
+                        <label className="slider-field" title={brushHint ? `Brush size (${brushHint})` : "Brush size"}>
+                          <span>
+                            <span className="slider-label-text">
+                              Brush size {brushHint && <kbd className="slider-key-hint" aria-hidden="true">{brushHint}</kbd>}
+                            </span>
+                            <b>{activeTonal.brush}px</b>
+                          </span>
+                          <input
+                            aria-label="Tonal Brush size"
+                            type="range"
+                            min={4}
+                            max={160}
+                            value={activeTonal.brush}
+                            onChange={e => {
+                              const val = Number(e.target.value);
+                              setTonalSettings(prev => ({ ...prev, [tool]: { ...prev[tool], brush: val } }));
+                            }}
+                            disabled={!fileName || busy || showResult}
+                          />
+                        </label>
+                      );
+                    })()}
+                    <label className="slider-field">
+                      <span>Hardness <b>{tonalSettings[tool].hardness}%</b></span>
+                      <input
+                        aria-label="Tonal Brush Hardness"
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={tonalSettings[tool].hardness}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setTonalSettings(prev => ({ ...prev, [tool]: { ...prev[tool], hardness: val } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <label className="slider-field">
+                      <span>Exposure <b>{tonalSettings[tool].exposure}%</b></span>
+                      <input
+                        aria-label="Tonal Brush Exposure"
+                        type="range"
+                        min={1}
+                        max={100}
+                        value={tonalSettings[tool].exposure}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setTonalSettings(prev => ({ ...prev, [tool]: { ...prev[tool], exposure: val } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <div className="insp-sub">
+                      <div className="insp-subtitle">Range</div>
+                      <div className="seg-toggle seg-toggle-3" role="group" aria-label="Tonal range">
+                        {(
+                          [
+                            { id: "shadows", label: "Shadows" },
+                            { id: "midtones", label: "Midtones" },
+                            { id: "highlights", label: "Highlights" }
+                          ] as const
+                        ).map(opt => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={tonalSettings[tool].range === opt.id ? "active" : ""}
+                            aria-pressed={tonalSettings[tool].range === opt.id}
+                            onClick={() =>
+                              setTonalSettings(prev => ({ ...prev, [tool]: { ...prev[tool], range: opt.id } }))
+                            }
+                            disabled={!fileName || busy || showResult}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <label className="check-inline">
+                      <input
+                        type="checkbox"
+                        checked={tonalSettings[tool].protectTones}
+                        onChange={e => {
+                          const checked = e.target.checked;
+                          setTonalSettings(prev => ({ ...prev, [tool]: { ...prev[tool], protectTones: checked } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                      <span>Protect tones</span>
+                    </label>
+                  </div>
+                ) : tool === "sponge" ? (
+                  <div className="insp-section">
+                    <div className="insp-title">Sponge Brush Options</div>
+                    {(() => {
+                      const brushHint = formatCharacterShortcutHint("[ / ]", singleKeyShortcutMode);
+                      return (
+                        <label className="slider-field" title={brushHint ? `Brush size (${brushHint})` : "Brush size"}>
+                          <span>
+                            <span className="slider-label-text">
+                              Brush size {brushHint && <kbd className="slider-key-hint" aria-hidden="true">{brushHint}</kbd>}
+                            </span>
+                            <b>{tonalSettings.sponge.brush}px</b>
+                          </span>
+                          <input
+                            aria-label="Sponge Brush size"
+                            type="range"
+                            min={4}
+                            max={160}
+                            value={tonalSettings.sponge.brush}
+                            onChange={e => {
+                              const val = Number(e.target.value);
+                              setTonalSettings(prev => ({ ...prev, sponge: { ...prev.sponge, brush: val } }));
+                            }}
+                            disabled={!fileName || busy || showResult}
+                          />
+                        </label>
+                      );
+                    })()}
+                    <label className="slider-field">
+                      <span>Hardness <b>{tonalSettings.sponge.hardness}%</b></span>
+                      <input
+                        aria-label="Sponge Brush Hardness"
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={tonalSettings.sponge.hardness}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setTonalSettings(prev => ({ ...prev, sponge: { ...prev.sponge, hardness: val } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <label className="slider-field">
+                      <span>Flow <b>{tonalSettings.sponge.flow}%</b></span>
+                      <input
+                        aria-label="Sponge Brush Flow"
+                        type="range"
+                        min={1}
+                        max={100}
+                        value={tonalSettings.sponge.flow}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setTonalSettings(prev => ({ ...prev, sponge: { ...prev.sponge, flow: val } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <div className="insp-sub">
+                      <div className="insp-subtitle">Mode</div>
+                      <div className="seg-toggle" role="group" aria-label="Sponge mode">
+                        <button
+                          type="button"
+                          className={tonalSettings.sponge.mode === "desaturate" ? "active" : ""}
+                          aria-pressed={tonalSettings.sponge.mode === "desaturate"}
+                          onClick={() =>
+                            setTonalSettings(prev => ({ ...prev, sponge: { ...prev.sponge, mode: "desaturate" } }))
+                          }
+                          disabled={!fileName || busy || showResult}
+                        >
+                          Desaturate
+                        </button>
+                        <button
+                          type="button"
+                          className={tonalSettings.sponge.mode === "saturate" ? "active" : ""}
+                          aria-pressed={tonalSettings.sponge.mode === "saturate"}
+                          onClick={() =>
+                            setTonalSettings(prev => ({ ...prev, sponge: { ...prev.sponge, mode: "saturate" } }))
+                          }
+                          disabled={!fileName || busy || showResult}
+                        >
+                          Saturate
+                        </button>
+                      </div>
+                    </div>
+                    <label className="check-inline">
+                      <input
+                        type="checkbox"
+                        checked={tonalSettings.sponge.vibrance}
+                        onChange={e => {
+                          const checked = e.target.checked;
+                          setTonalSettings(prev => ({ ...prev, sponge: { ...prev.sponge, vibrance: checked } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                      <span>Vibrance</span>
+                    </label>
+                  </div>
                 ) : tool === "object" ? (
                   <div className="insp-section">
                     <div className="insp-title">Object Select</div>
@@ -16719,7 +17519,7 @@ export default function App() {
                   </div>
                 )}
 
-                {tool !== "clone" && tool !== "heal" && (
+                {!isRetouchEditorTool(tool) && (
                 <>
                 <div className="insp-section">
                   <label className="slider-field">
@@ -16786,7 +17586,7 @@ export default function App() {
                 <div className="insp-actions">
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
-                  ) : tool === "clone" || tool === "heal" ? (
+                  ) : isRetouchEditorTool(tool) ? (
                     <div className="retouch-footer-note">Strokes commit directly to Edit History</div>
                   ) : (
                     <>
@@ -17574,19 +18374,37 @@ export default function App() {
                             </div>
 
                             {(editMaskTool === "brush" || editMaskTool === "eraser") && (
-                              <label className="slider-field">
-                                <span>
-                                  Brush Size <b>{editMaskBrushSize} px</b>
-                                </span>
-                                <input
-                                  type="range"
-                                  min={4}
-                                  max={200}
-                                  value={editMaskBrushSize}
-                                  disabled={!fileName || busy}
-                                  onChange={e => setEditMaskBrushSize(Number(e.target.value))}
-                                />
-                              </label>
+                              <>
+                                <label className="slider-field">
+                                  <span>
+                                    Brush Size <b>{editMaskBrushSize} px</b>
+                                  </span>
+                                  <input
+                                    type="range"
+                                    min={4}
+                                    max={200}
+                                    value={editMaskBrushSize}
+                                    disabled={!fileName || busy}
+                                    onChange={e => setEditMaskBrushSize(Number(e.target.value))}
+                                  />
+                                </label>
+                                <label className="slider-field">
+                                  <span>
+                                    Flow <b className={editMaskFlow < 100 ? "changed" : ""}>{editMaskFlow}%</b>
+                                  </span>
+                                  <input
+                                    type="range"
+                                    min={1}
+                                    max={100}
+                                    value={editMaskFlow}
+                                    disabled={!fileName || busy}
+                                    onChange={e => {
+                                      const next = Number(e.target.value);
+                                      setEditMaskFlow(Number.isFinite(next) ? Math.max(1, Math.min(100, Math.round(next))) : 100);
+                                    }}
+                                  />
+                                </label>
+                              </>
                             )}
 
                             <label className="slider-field">
@@ -18144,7 +18962,11 @@ export default function App() {
                                   min={0}
                                   max={100}
                                   value={Math.round(selectedOverlay.opacity)}
-                                  onChange={e => updateSelectedOverlay({ opacity: Number(e.target.value) })}
+                                  onChange={e => updateSelectedOverlay({ opacity: Number(e.target.value) }, false)}
+                                  onPointerUp={commitPendingOverlaySlider}
+                                  onPointerCancel={commitPendingOverlaySlider}
+                                  onKeyUp={commitPendingOverlaySlider}
+                                  onBlur={commitPendingOverlaySlider}
                                 />
                               </label>
                               <label className="slider-field">
@@ -18154,7 +18976,11 @@ export default function App() {
                                   min={-180}
                                   max={180}
                                   value={Math.round(selectedOverlay.rotationDeg)}
-                                  onChange={e => updateSelectedOverlay({ rotationDeg: Number(e.target.value) })}
+                                  onChange={e => updateSelectedOverlay({ rotationDeg: Number(e.target.value) }, false)}
+                                  onPointerUp={commitPendingOverlaySlider}
+                                  onPointerCancel={commitPendingOverlaySlider}
+                                  onKeyUp={commitPendingOverlaySlider}
+                                  onBlur={commitPendingOverlaySlider}
                                 />
                               </label>
                             </div>
@@ -18189,6 +19015,42 @@ export default function App() {
                               </button>
                             </div>
                           </>
+                        )}
+
+                        <div className="row-inputs">
+                          <button
+                            type="button"
+                            className="subtle small-btn"
+                            onClick={undoOverlayStage}
+                            disabled={!overlayCanUndo || busy || overlayApplying}
+                            title={`Undo overlay change (${primaryMod}+Z)`}
+                          >
+                            Undo
+                          </button>
+                          <button
+                            type="button"
+                            className="subtle small-btn"
+                            onClick={redoOverlayStage}
+                            disabled={!overlayCanRedo || busy || overlayApplying}
+                            title={`Redo overlay change (${primaryMod}+Y)`}
+                          >
+                            Redo
+                          </button>
+                          <button
+                            type="button"
+                            className="subtle small-btn"
+                            onClick={deleteSelectedOverlay}
+                            disabled={!overlaySelectedId || busy || overlayApplying}
+                            title="Delete selected overlay (Delete / Backspace)"
+                          >
+                            Delete
+                          </button>
+                        </div>
+
+                        {overlayItems.length > 0 && (
+                          <p className="hint-text" style={{ margin: 0 }}>
+                            Arrows nudge 1px (Shift: 10px) · Shift+rotate snaps 15° · Del removes
+                          </p>
                         )}
 
                         <div className="row-inputs overlay-footer-row">
@@ -20202,76 +21064,6 @@ export default function App() {
 
       <footer>{APP_FOOTER_COPY} {formatStudioFooterMetadataStatus(metadataPolicy)}</footer>
 
-      {pendingWorkspaceTab && (
-        <div
-          className="modal-backdrop"
-          onClick={() => setPendingWorkspaceTab(null)}
-        >
-          <div
-            className="modal-card confirm-modal-card"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="uncommitted-edit-title"
-            onClick={e => e.stopPropagation()}
-          >
-            <div className="modal-head">
-              <strong id="uncommitted-edit-title">Uncommitted Color & Tone edits</strong>
-              <button
-                type="button"
-                className="subtle small-btn"
-                onClick={() => setPendingWorkspaceTab(null)}
-                aria-label="Close dialog"
-              >
-                ✕
-              </button>
-            </div>
-            <div className="confirm-modal-body">
-              <p>
-                You have {changedAdjCount === 1 ? "1 uncommitted color adjustment" : `${changedAdjCount} uncommitted color adjustments`}. Apply or discard before switching to{" "}
-                {getWorkspaceTabLabel(pendingWorkspaceTab)}?
-              </p>
-            </div>
-            <div className="modal-foot">
-              <div className="confirm-modal-actions">
-                <button
-                  type="button"
-                  className="subtle small-btn"
-                  onClick={() => setPendingWorkspaceTab(null)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="subtle small-btn danger-link"
-                  onClick={() => {
-                    const target = pendingWorkspaceTab;
-                    setAdj(DEFAULT_ADJUSTMENTS);
-                    setEditShowBefore(false);
-                    setPendingWorkspaceTab(null);
-                    performWorkspaceSwitch(target);
-                  }}
-                >
-                  Discard
-                </button>
-                <button
-                  type="button"
-                  className="primary small-btn"
-                  onClick={() => {
-                    const target = pendingWorkspaceTab;
-                    const applied = applyAdjustments();
-                    setPendingWorkspaceTab(null);
-                    if (applied) {
-                      performWorkspaceSwitch(target);
-                    }
-                  }}
-                >
-                  Apply & switch
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
       {pendingCardinalTransform && (
         <div
           className="modal-backdrop"
