@@ -10,6 +10,7 @@ import {
   saveExportPrefs,
   type ExportPrefs
 } from "./exportPrefs";
+import { resolveEffectiveBgColor, resolveEffectiveBgMode } from "./exportValidation";
 
 function createMemoryStorage(initial: Record<string, string> = {}): Storage {
   const store = new Map<string, string>(Object.entries(initial));
@@ -96,19 +97,26 @@ describe("sanitizeExportPrefs", () => {
     );
   });
 
-  it("normalizes incompatible format combinations", () => {
-    expect(
-      sanitizeExportPrefs({
-        format: "image/jpeg",
-        bgMode: "transparent",
-        targetKb: "500"
-      })
-    ).toEqual({
-      ...DEFAULT_EXPORT_PREFS,
+  it("preserves transparent bgMode intent for JPEG while normalizing unsupported PNG targetKb", () => {
+    const jpegTransparent = sanitizeExportPrefs({
       format: "image/jpeg",
-      bgMode: "white",
+      bgMode: "transparent",
       targetKb: "500"
     });
+    expect(jpegTransparent).toEqual({
+      ...DEFAULT_EXPORT_PREFS,
+      format: "image/jpeg",
+      bgMode: "transparent",
+      targetKb: "500"
+    });
+    expect(resolveEffectiveBgMode(jpegTransparent.format, jpegTransparent.bgMode)).toBe("white");
+    expect(
+      resolveEffectiveBgColor(
+        jpegTransparent.format,
+        jpegTransparent.bgMode,
+        jpegTransparent.customBg
+      )
+    ).toBe("#ffffff");
 
     expect(
       sanitizeExportPrefs({
@@ -188,13 +196,13 @@ describe("exportPrefs localStorage persistence", () => {
     expect(resetExportPrefs(createThrowingStorage())).toEqual(DEFAULT_EXPORT_PREFS);
   });
 
-  it("sanitizes corrupt JSON and stale incompatible payloads on load", () => {
+  it("sanitizes corrupt JSON, preserves JPEG transparent intent, and stays compatible with stored white JPEG payloads", () => {
     const corruptStorage = createMemoryStorage({
       [EXPORT_PREFS_STORAGE_KEY]: "{not-valid-json"
     });
     expect(loadExportPrefs(corruptStorage)).toEqual(DEFAULT_EXPORT_PREFS);
 
-    const incompatibleStorage = createMemoryStorage({
+    const jpegTransparentStorage = createMemoryStorage({
       [EXPORT_PREFS_STORAGE_KEY]: JSON.stringify({
         format: "image/jpeg",
         quality: 150,
@@ -204,12 +212,31 @@ describe("exportPrefs localStorage persistence", () => {
         targetKb: "500"
       })
     });
-    expect(loadExportPrefs(incompatibleStorage)).toEqual({
+    expect(loadExportPrefs(jpegTransparentStorage)).toEqual({
       format: "image/jpeg",
       quality: 100,
-      bgMode: "white",
+      bgMode: "transparent",
       customBg: "#abcdef",
       resizeMode: "stretch",
+      targetKb: "500"
+    });
+
+    const legacyJpegWhiteStorage = createMemoryStorage({
+      [EXPORT_PREFS_STORAGE_KEY]: JSON.stringify({
+        format: "image/jpeg",
+        quality: 90,
+        bgMode: "white",
+        customBg: "#ffffff",
+        resizeMode: "fit",
+        targetKb: "500"
+      })
+    });
+    expect(loadExportPrefs(legacyJpegWhiteStorage)).toEqual({
+      format: "image/jpeg",
+      quality: 90,
+      bgMode: "white",
+      customBg: "#ffffff",
+      resizeMode: "fit",
       targetKb: "500"
     });
   });

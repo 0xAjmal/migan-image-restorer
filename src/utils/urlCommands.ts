@@ -2,7 +2,7 @@ import type { WorkspaceTab } from "../types/document";
 import type { EditorTool } from "./keyboardShortcuts";
 import { APP_BRAND_NAME } from "./uiCopy";
 
-export type EditSectionKey = "crop" | "resize" | "rotate" | "color" | "text" | "overlay" | "frame" | "annotate" | "redact";
+export type EditSectionKey = "crop" | "resize" | "rotate" | "lens" | "color" | "text" | "overlay" | "frame" | "annotate" | "redact";
 export type ColorTabKey = "basic" | "levels" | "curves" | "hsl" | "lut";
 export type EnhanceModeKey =
   | "sharpen"
@@ -49,6 +49,9 @@ const VALID_TOOLS = new Set<EditorTool>([
   "colorRange",
   "clone",
   "heal",
+  "dodge",
+  "burn",
+  "sponge",
   "dustScratch",
   "hand"
 ]);
@@ -57,6 +60,7 @@ const VALID_EDIT_SECTIONS = new Set<EditSectionKey>([
   "crop",
   "resize",
   "rotate",
+  "lens",
   "color",
   "text",
   "overlay",
@@ -87,12 +91,17 @@ const SLUG_ALIASES: Record<string, RouteCommand> = {
   "dust-scratches": { workspace: "restore", tool: "dustScratch" },
   clone: { workspace: "restore", tool: "clone" },
   heal: { workspace: "restore", tool: "heal" },
+  dodge: { workspace: "restore", tool: "dodge" },
+  burn: { workspace: "restore", tool: "burn" },
+  sponge: { workspace: "restore", tool: "sponge" },
   edit: { workspace: "edit" },
   crop: { workspace: "edit", editSection: "crop" },
   resize: { workspace: "edit", editSection: "resize" },
   rotate: { workspace: "edit", editSection: "rotate" },
   perspective: { workspace: "edit", editSection: "rotate" },
   straighten: { workspace: "edit", editSection: "rotate" },
+  lens: { workspace: "edit", editSection: "lens" },
+  "lens-correction": { workspace: "edit", editSection: "lens" },
   adjust: { workspace: "edit", editSection: "color" },
   color: { workspace: "edit", editSection: "color" },
   curves: { workspace: "edit", editSection: "color", colorTab: "curves" },
@@ -309,6 +318,7 @@ export function getSeoMetaForState(state: {
       crop: "Crop Image",
       resize: "Resize Image",
       rotate: "Straighten & Perspective",
+      lens: "Lens Correction",
       color: "Color, Curves & 3D LUTs",
       text: "Add Text & Watermarks",
       overlay: "Image Overlay & Logo Placement",

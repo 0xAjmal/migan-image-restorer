@@ -901,6 +901,84 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(miganSession.release).not.toHaveBeenCalled();
   });
 
+  it("streams tileProgress during lensBlur and cancels cleanly mid-render", async () => {
+    await loadWorker({ webgpuAvailable: false });
+
+    const w = 64;
+    const h = 48;
+    const src = new Uint8ClampedArray(w * h * 4);
+    const depth = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        src[idx] = (x * 4) & 255;
+        src[idx + 1] = (y * 5) & 255;
+        src[idx + 2] = 180;
+        src[idx + 3] = 255;
+        depth[y * w + x] = x < 32 ? 0.1 : 0.9;
+      }
+    }
+
+    // Complete run emits multiple tileProgress events and a final result
+    await workerSelf.onmessage!({
+      data: {
+        type: "lensBlur",
+        requestId: 601,
+        width: w,
+        height: h,
+        imageRgba: src.slice().buffer,
+        depthMap: depth.slice().buffer,
+        depthWidth: w,
+        depthHeight: h,
+        aperturePct: 80,
+        focusDepthPct: 10,
+        focusRangePct: 15,
+        bokehBoostPct: 40,
+        rowsPerChunk: 12
+      }
+    } as MessageEvent);
+
+    const progressMsgs = postedMessages.filter(m => m.requestId === 601 && m.type === "tileProgress");
+    expect(progressMsgs.length).toBeGreaterThanOrEqual(4);
+    expect(progressMsgs[progressMsgs.length - 1]).toMatchObject({ current: h, total: h });
+    const resultMsg = postedMessages.find(m => m.requestId === 601 && m.type === "result");
+    expect(resultMsg).toBeDefined();
+    expect(resultMsg?.width).toBe(w);
+    expect(resultMsg?.height).toBe(h);
+
+    // Mid-render cancel stops without posting a result
+    let cancelledOnce = false;
+    workerSelf.postMessage.mockImplementation((msg: Record<string, unknown>) => {
+      postedMessages.push(msg);
+      if (msg.type === "tileProgress" && msg.requestId === 602 && !cancelledOnce) {
+        cancelledOnce = true;
+        void workerSelf.onmessage!({ data: { type: "cancel", requestId: 602 } } as MessageEvent);
+      }
+    });
+
+    await workerSelf.onmessage!({
+      data: {
+        type: "lensBlur",
+        requestId: 602,
+        width: w,
+        height: h,
+        imageRgba: src.slice().buffer,
+        depthMap: depth.slice().buffer,
+        depthWidth: w,
+        depthHeight: h,
+        aperturePct: 80,
+        focusDepthPct: 10,
+        focusRangePct: 15,
+        bokehBoostPct: 40,
+        rowsPerChunk: 8
+      }
+    } as MessageEvent);
+
+    expect(postedMessages.some(m => m.requestId === 602 && m.type === "tileProgress")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 602 && m.type === "cancelled")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 602 && m.type === "result")).toBe(false);
+  });
+
   it("handles heal requests on CPU without loading ONNX sessions", async () => {
     await loadWorker({ webgpuAvailable: true });
     const w = 24;
@@ -1256,6 +1334,93 @@ describe("inpaintWorker LRU session cache integration", () => {
       }
     } as MessageEvent);
     expect(postedMessages.some(m => m.requestId === 106 && m.type === "error")).toBe(true);
+  });
+
+  it("decodes hover previews at native mask resolution and materializes exact full-resolution masks from cached logits without re-running ONNX", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const w = 1024;
+    const h = 512;
+
+    await dispatch({
+      type: "segmentEncode",
+      requestId: 150,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      imageVersion: 7,
+      width: w,
+      height: h,
+      imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+    });
+
+    // Hover preview decode capped at 256px longest edge
+    await dispatch({
+      type: "segmentDecode",
+      requestId: 151,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      imageVersion: 7,
+      points: [{ x: 512, y: 256, label: 1 }],
+      previewMode: true,
+      maxDecodeDim: 256
+    });
+
+    const previewMsg = postedMessages.find(m => m.requestId === 151 && m.type === "segmentDecoded");
+    expect(previewMsg).toBeDefined();
+    expect(previewMsg!.isPreview).toBe(true);
+    const previewPatch = previewMsg!.patch as { rect: { x: number; y: number; w: number; h: number }; data: ArrayBuffer };
+    const destRect = previewMsg!.destRect as { x: number; y: number; w: number; h: number };
+    expect(previewPatch).not.toBeNull();
+    expect(previewPatch.rect.w).toBeLessThanOrEqual(256);
+    expect(previewPatch.rect.h).toBeLessThanOrEqual(128);
+    expect(destRect.w).toBeGreaterThan(previewPatch.rect.w);
+
+    const decSession = createdSessions.find(s => s.id.includes("samDecoder"))!;
+    expect(decSession.run).toHaveBeenCalledTimes(1);
+
+    // Materialize full resolution from cached logit plane — must NOT re-run ONNX decoder
+    await dispatch({
+      type: "segmentMaterialize",
+      requestId: 152,
+      imageVersion: 7,
+      decodeId: previewMsg!.decodeId
+    });
+    const matMsg = postedMessages.find(m => m.requestId === 152 && m.type === "segmentDecoded");
+    expect(matMsg).toBeDefined();
+    expect(matMsg!.isPreview).toBe(false);
+    expect(decSession.run).toHaveBeenCalledTimes(1);
+
+    const matPatch = matMsg!.patch as { rect: { x: number; y: number; w: number; h: number }; data: ArrayBuffer };
+    expect(matPatch).not.toBeNull();
+
+    // Verify bit-for-bit parity with direct full-resolution segmentDecode
+    await dispatch({
+      type: "segmentDecode",
+      requestId: 153,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      imageVersion: 7,
+      points: [{ x: 512, y: 256, label: 1 }]
+    });
+    const fullMsg = postedMessages.find(m => m.requestId === 153 && m.type === "segmentDecoded");
+    expect(fullMsg).toBeDefined();
+    expect(fullMsg!.isPreview).toBe(false);
+    expect(decSession.run).toHaveBeenCalledTimes(2);
+
+    const fullPatch = fullMsg!.patch as { rect: { x: number; y: number; w: number; h: number }; data: ArrayBuffer };
+    expect(matPatch.rect).toEqual(fullPatch.rect);
+    expect(new Uint8Array(matPatch.data)).toEqual(new Uint8Array(fullPatch.data));
+
+    // Clearing embedding also disposes cached logit plane
+    await dispatch({ type: "clearSegmentEmbedding", requestId: 154 });
+    await workerSelf.onmessage!({
+      data: {
+        type: "segmentMaterialize",
+        requestId: 155,
+        imageVersion: 7,
+        decodeId: fullMsg!.decodeId
+      }
+    } as MessageEvent);
+    expect(postedMessages.some(m => m.requestId === 155 && m.type === "error")).toBe(true);
   });
 
   it("disposes ONNX tensors cleanly when an in-flight segmentEncode is cancelled", async () => {
@@ -2712,8 +2877,11 @@ describe("inpaintWorker prefetchModel and catalog metadata", () => {
       }))
     });
 
+    const bundleAssets = MODEL_CATALOG.dreamlite2.assets;
+    let assetIndex = 0;
     vi.spyOn(crypto.subtle, "digest").mockImplementation(async () => {
-      return hexToBytes(MODEL_CATALOG.dl2TextEncoder.sha256).buffer;
+      const asset = bundleAssets[assetIndex++];
+      return hexToBytes(asset.sha256).buffer;
     });
 
     const requestedUrls: string[] = [];
@@ -2748,18 +2916,18 @@ describe("inpaintWorker prefetchModel and catalog metadata", () => {
         type: "prefetchModel",
         requestId: 102,
         ortPath: "https://example.test/ort/",
-        modelKey: "dl2TextEncoder"
+        modelKey: "dreamlite2"
       }
     } as MessageEvent);
 
-    expect(requestedUrls).toEqual([MODEL_CATALOG.dl2TextEncoder.url]);
-    expect(cachePut).toHaveBeenCalledTimes(1);
-    expect(cachePut.mock.calls[0][0]).toBe(MODEL_CATALOG.dl2TextEncoder.url);
+    expect(requestedUrls).toEqual(bundleAssets.map(asset => asset.url));
+    expect(cachePut).toHaveBeenCalledTimes(bundleAssets.length);
+    expect(cachePut.mock.calls.map(call => call[0])).toEqual(bundleAssets.map(asset => asset.url));
     expect(posted).toContainEqual({
       type: "modelPrefetched",
       requestId: 102,
-      modelKey: "dl2TextEncoder",
-      sizeBytes: payload.byteLength
+      modelKey: "dreamlite2",
+      sizeBytes: payload.byteLength * bundleAssets.length
     });
   });
 

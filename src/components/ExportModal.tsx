@@ -1,9 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_AVIF_SPEED,
-  detectAvifEncoderBackend,
-  getCachedAvifEncoderBackend,
-  type AvifEncoderBackend,
   type AvifEncodingSpeed
 } from "../utils/avifEncoder";
 import { getClipboardErrorMessage, writeCanvasToClipboard } from "../utils/clipboard";
@@ -34,6 +31,7 @@ import {
   exportImagePack,
   HD_4K_PACK_PRESET_IDS,
   PRINT_PACK_PRESET_IDS,
+  resolveOrientedPresetDimensions,
   SCALE_MULTIPLIERS,
   SOCIAL_PACK_PRESET_IDS,
   type ExportPackProgress,
@@ -43,14 +41,13 @@ import {
 } from "../utils/exportPack";
 import {
   DEFAULT_METADATA_POLICY,
-  formatMetadataPolicyDescription,
   formatMetadataPolicyStatus,
   type ExtractedMetadata,
   type MetadataPolicy
 } from "../utils/imageMetadata";
 import {
   areExportPrefsEqual,
-  isDefaultExportPrefs,
+  DEFAULT_EXPORT_PREFS,
   loadExportPrefs,
   resetExportPrefs,
   saveExportPrefs,
@@ -66,20 +63,26 @@ import {
   evaluatePrintQualityWarning,
   formatDimensionValue,
   formatPhysicalDimensions,
+  getExportFormatCapabilities,
+  getPrintDpiHint,
   isTargetSizeSupported,
-  isTransparencySupported,
   MAX_DPI,
   MIN_DPI,
-  normalizeExportOptionsForFormat,
   parseDpiDraft,
   parsePhysicalDimensionDraft,
   physicalToPixels,
   pixelsToPhysical,
+  resolveEffectiveBgColor,
   type DimensionUnit,
   type ExportBgMode,
   type PresetSelection
 } from "../utils/exportValidation";
 import { isAbortError } from "../worker/requestController";
+import {
+  ExportFormatField,
+  ExportOptionsFields,
+  useAvifEncoderBackend
+} from "./ExportOptionsFields";
 import { MetadataInspector } from "./MetadataInspector";
 
 export type { ExportFormat };
@@ -110,6 +113,63 @@ interface CachedExport {
 }
 
 const PRESET_CATEGORIES: ReadonlyArray<ExportPresetCategory> = ["digital", "print", "id"];
+
+export interface ExportModalResettableState {
+  prefs: ExportPrefs;
+  avifSpeed: AvifEncodingSpeed;
+  selectedPreset: PresetSelection;
+  unit: DimensionUnit;
+  dpi: number;
+  dpiMode: "preset" | "custom";
+  hasExplicitDpi: boolean;
+  width: number;
+  height: number;
+  lockAspect: boolean;
+  metadataPolicy: MetadataPolicy;
+  outputMode: ExportOutputMode;
+}
+
+export function createDefaultExportModalState(
+  sourceWidth: number,
+  sourceHeight: number
+): ExportModalResettableState {
+  return {
+    prefs: { ...DEFAULT_EXPORT_PREFS },
+    avifSpeed: DEFAULT_AVIF_SPEED,
+    selectedPreset: "0",
+    unit: "px",
+    dpi: DEFAULT_DPI,
+    dpiMode: "preset",
+    hasExplicitDpi: false,
+    width: sourceWidth,
+    height: sourceHeight,
+    lockAspect: true,
+    metadataPolicy: DEFAULT_METADATA_POLICY,
+    outputMode: "result"
+  };
+}
+
+export function isDefaultExportModalState(
+  state: ExportModalResettableState,
+  sourceWidth: number,
+  sourceHeight: number
+): boolean {
+  const defaults = createDefaultExportModalState(sourceWidth, sourceHeight);
+  return (
+    areExportPrefsEqual(state.prefs, defaults.prefs) &&
+    state.avifSpeed === defaults.avifSpeed &&
+    state.selectedPreset === defaults.selectedPreset &&
+    state.unit === defaults.unit &&
+    state.dpi === defaults.dpi &&
+    state.dpiMode === defaults.dpiMode &&
+    state.hasExplicitDpi === defaults.hasExplicitDpi &&
+    state.width === defaults.width &&
+    state.height === defaults.height &&
+    state.lockAspect === defaults.lockAspect &&
+    state.metadataPolicy === defaults.metadataPolicy &&
+    state.outputMode === defaults.outputMode
+  );
+}
 
 export const SPLIT_COMMIT_DEBOUNCE_MS = 150;
 
@@ -284,10 +344,7 @@ export function createSplitCommitController({
 }
 
 function formatLabel(format: ExportFormat): string {
-  if (format === "image/jpeg") return "JPEG";
-  if (format === "image/webp") return "WebP";
-  if (format === "image/avif") return "AVIF";
-  return "PNG";
+  return getExportFormatCapabilities(format).label;
 }
 
 function dpiPresetLabel(value: (typeof DPI_PRESETS)[number]): string {
@@ -350,9 +407,7 @@ export function ExportModal({
   const [resizeMode, setResizeMode] = useState<ResizeMode>(initialPrefs.resizeMode);
   const [quality, setQuality] = useState(initialPrefs.quality);
   const [avifSpeed, setAvifSpeed] = useState<AvifEncodingSpeed>(DEFAULT_AVIF_SPEED);
-  const [avifBackend, setAvifBackend] = useState<AvifEncoderBackend | null>(() =>
-    getCachedAvifEncoderBackend()
-  );
+  const avifBackend = useAvifEncoderBackend(format);
   const [bgMode, setBgMode] = useState<ExportBgMode>(initialPrefs.bgMode);
   const [customBg, setCustomBg] = useState(initialPrefs.customBg);
   const [targetKb, setTargetKb] = useState<ExportTargetKb>(initialPrefs.targetKb);
@@ -414,17 +469,7 @@ export function ExportModal({
     [activeSourceCanvas]
   );
   const targetSizeSupported = isTargetSizeSupported(format);
-  const transparencySupported = isTransparencySupported(format);
-  const effectiveBg =
-    format === "image/jpeg" && bgMode === "transparent"
-      ? "#ffffff"
-      : bgMode === "transparent"
-      ? "transparent"
-      : bgMode === "white"
-      ? "#ffffff"
-      : bgMode === "black"
-      ? "#000000"
-      : customBg;
+  const effectiveBg = resolveEffectiveBgColor(format, bgMode, customBg);
   const parsedTargetKb = targetSizeSupported && Number(targetKb) > 0 ? Number(targetKb) : 0;
 
   const packVariants = useMemo<ExportPackVariant[]>(() => {
@@ -511,7 +556,24 @@ export function ExportModal({
     () => ({ format, quality, bgMode, customBg, resizeMode, targetKb }),
     [format, quality, bgMode, customBg, resizeMode, targetKb]
   );
-  const isDefaultPrefs = isDefaultExportPrefs(currentPrefs);
+  const isDefaultState = isDefaultExportModalState(
+    {
+      prefs: currentPrefs,
+      avifSpeed,
+      selectedPreset,
+      unit,
+      dpi,
+      dpiMode,
+      hasExplicitDpi,
+      width,
+      height,
+      lockAspect,
+      metadataPolicy,
+      outputMode
+    },
+    sourceCanvas.width,
+    sourceCanvas.height
+  );
 
   useEffect(() => {
     if (areExportPrefsEqual(currentPrefs, lastPersistedPrefsRef.current)) {
@@ -718,25 +780,6 @@ export function ExportModal({
     };
   }, []);
 
-  // Lazily probe native AVIF canvas support only when AVIF format is selected.
-  useEffect(() => {
-    if (format !== "image/avif") return;
-    const cached = getCachedAvifEncoderBackend();
-    if (cached) {
-      setAvifBackend(cached);
-      return;
-    }
-    let cancelled = false;
-    detectAvifEncoderBackend().then(backend => {
-      if (!cancelled && isMountedRef.current) {
-        setAvifBackend(backend);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [format]);
-
   useEffect(() => {
     if (comparePending) {
       setPreviewUpdating(!compareDecodeError);
@@ -853,6 +896,20 @@ export function ExportModal({
     setHeightDraft(formatDraftForPx(current.height, nextUnit, dpi));
   }
 
+  function handleSwapDimensions() {
+    const current = commitPendingDimensions();
+    const nextWidth = current.height;
+    const nextHeight = current.width;
+    setWidth(nextWidth);
+    setHeight(nextHeight);
+    setWidthDraft(formatDraftForPx(nextWidth, unit, dpi));
+    setHeightDraft(formatDraftForPx(nextHeight, unit, dpi));
+    lastEditedAxisRef.current = null;
+    if (nextWidth !== nextHeight) {
+      setLockAspect(false);
+    }
+  }
+
   function applyDpi(nextDpiValue: number) {
     const clamped = clampDpi(nextDpiValue);
     setDpi(clamped);
@@ -909,16 +966,25 @@ export function ExportModal({
     lastEditedAxisRef.current = null;
     setSelectedPreset(String(idx));
     if (p.category !== "digital" && p.unit && p.dpi && p.physicalWidth && p.physicalHeight && p.w && p.h) {
+      const oriented = resolveOrientedPresetDimensions(
+        p,
+        activeSourceCanvas.width,
+        activeSourceCanvas.height
+      );
+      const nextWidth = oriented.w ?? p.w;
+      const nextHeight = oriented.h ?? p.h;
+      const nextPhysicalWidth = oriented.physicalWidth ?? p.physicalWidth;
+      const nextPhysicalHeight = oriented.physicalHeight ?? p.physicalHeight;
       setUnit(p.unit);
       setDpi(p.dpi);
       setDpiMode((DPI_PRESETS as ReadonlyArray<number>).includes(p.dpi) ? "preset" : "custom");
       setDpiDraft(String(p.dpi));
       setHasExplicitDpi(true);
       setLockAspect(false);
-      setWidth(p.w);
-      setHeight(p.h);
-      setWidthDraft(formatDimensionValue(p.physicalWidth, p.unit));
-      setHeightDraft(formatDimensionValue(p.physicalHeight, p.unit));
+      setWidth(nextWidth);
+      setHeight(nextHeight);
+      setWidthDraft(formatDimensionValue(nextPhysicalWidth, p.unit));
+      setHeightDraft(formatDimensionValue(nextPhysicalHeight, p.unit));
       if (p.recommendedResizeMode) {
         setResizeMode(p.recommendedResizeMode);
       }
@@ -988,26 +1054,37 @@ export function ExportModal({
   }
 
   function handleFormatChange(nextFormat: ExportFormat) {
-    const normalized = normalizeExportOptionsForFormat(nextFormat, { targetKb, bgMode });
     setFormat(nextFormat);
-    if (normalized.targetKb !== targetKb) {
-      setTargetKb(normalized.targetKb as ExportTargetKb);
-    }
-    if (normalized.bgMode !== bgMode) {
-      setBgMode(normalized.bgMode);
+    if (!isTargetSizeSupported(nextFormat) && targetKb !== "") {
+      setTargetKb("");
     }
   }
 
   function handleResetDefaults() {
-    const defaults = resetExportPrefs();
-    lastPersistedPrefsRef.current = defaults;
-    setFormat(defaults.format);
-    setResizeMode(defaults.resizeMode);
-    setQuality(defaults.quality);
-    setAvifSpeed(DEFAULT_AVIF_SPEED);
-    setBgMode(defaults.bgMode);
-    setCustomBg(defaults.customBg);
-    setTargetKb(defaults.targetKb);
+    const persistedDefaults = resetExportPrefs();
+    const defaults = createDefaultExportModalState(sourceCanvas.width, sourceCanvas.height);
+    lastPersistedPrefsRef.current = persistedDefaults;
+    lastEditedAxisRef.current = null;
+    setFormat(persistedDefaults.format);
+    setResizeMode(persistedDefaults.resizeMode);
+    setQuality(persistedDefaults.quality);
+    setBgMode(persistedDefaults.bgMode);
+    setCustomBg(persistedDefaults.customBg);
+    setTargetKb(persistedDefaults.targetKb);
+    setAvifSpeed(defaults.avifSpeed);
+    setSelectedPreset(defaults.selectedPreset);
+    setUnit(defaults.unit);
+    setDpi(defaults.dpi);
+    setDpiMode(defaults.dpiMode);
+    setDpiDraft(String(defaults.dpi));
+    setHasExplicitDpi(defaults.hasExplicitDpi);
+    setWidth(defaults.width);
+    setHeight(defaults.height);
+    setWidthDraft(String(defaults.width));
+    setHeightDraft(String(defaults.height));
+    setLockAspect(defaults.lockAspect);
+    handleMetadataPolicyChange(defaults.metadataPolicy);
+    setOutputMode(defaults.outputMode);
   }
 
   async function handlePackExport() {
@@ -1205,20 +1282,12 @@ export function ExportModal({
     setNote("");
     setNoteTone("info");
     try {
-      const pngBg =
-        bgMode === "transparent"
-          ? "transparent"
-          : bgMode === "white"
-          ? "#ffffff"
-          : bgMode === "black"
-          ? "#000000"
-          : customBg;
       const outCanvas = exportCacheRef.current!.getPreparedCanvas({
         sourceCanvas: copySourceCanvas,
         width: exportWidth,
         height: exportHeight,
         resizeMode,
-        effectiveBg: pngBg
+        effectiveBg
       });
       await writeCanvasToClipboard(outCanvas);
       if (isMountedRef.current) {
@@ -1299,11 +1368,12 @@ export function ExportModal({
     isIdPreset
   ]);
 
-  const showWebpPrintHint =
-    format === "image/webp" &&
+  const printDpiHint =
     (exportMode === "single"
       ? isPhysicalWorkflow
-      : packVariants.some(variant => variant.dpi !== undefined));
+      : packVariants.some(variant => variant.dpi !== undefined))
+      ? getPrintDpiHint(format)
+      : null;
 
   const packCount = packVariants.length;
   const isSocialPackActive =
@@ -1334,7 +1404,7 @@ export function ExportModal({
               type="button"
               className="subtle small-btn"
               onClick={handleResetDefaults}
-              disabled={exporting || isDefaultPrefs}
+              disabled={exporting || isDefaultState}
             >
               Reset defaults
             </button>
@@ -1613,19 +1683,12 @@ export function ExportModal({
                   </select>
                 </label>
 
-                <label className="field">Format
-                  <select value={format} onChange={e => handleFormatChange(e.target.value as ExportFormat)}>
-                    <option value="image/png">PNG (Lossless · Alpha)</option>
-                    <option value="image/jpeg">JPEG (Smallest photos)</option>
-                    <option value="image/webp">WebP (Modern · Alpha)</option>
-                    <option value="image/avif">AVIF (Smallest · Alpha)</option>
-                  </select>
-                  {showWebpPrintHint && (
-                    <span className="field-hint">
-                      WebP has no native DPI header and relies on optional EXIF metadata. Use JPEG or PNG for print labs.
-                    </span>
-                  )}
-                </label>
+                <ExportFormatField
+                  format={format}
+                  disabled={exporting}
+                  printDpiHint={printDpiHint}
+                  onChange={handleFormatChange}
+                />
 
                 <div className="modal-dims-block">
                   <div className="modal-dims-header">
@@ -1663,6 +1726,17 @@ export function ExportModal({
                         }}
                       />
                     </label>
+
+                    <button
+                      type="button"
+                      className="cutout-canvas-swap-btn modal-dims-swap-btn"
+                      aria-label="Swap width and height"
+                      title="Swap width and height"
+                      disabled={exporting || width === height}
+                      onClick={handleSwapDimensions}
+                    >
+                      ⇄
+                    </button>
 
                     <label className="field">Height ({unit})
                       <input
@@ -1731,19 +1805,12 @@ export function ExportModal({
             )}
 
             {exportMode === "pack" && (
-              <label className="field">Format
-                <select value={format} disabled={exporting} onChange={e => handleFormatChange(e.target.value as ExportFormat)}>
-                  <option value="image/png">PNG (Lossless · Alpha)</option>
-                  <option value="image/jpeg">JPEG (Smallest photos)</option>
-                  <option value="image/webp">WebP (Modern · Alpha)</option>
-                  <option value="image/avif">AVIF (Smallest · Alpha)</option>
-                </select>
-                {showWebpPrintHint && (
-                  <span className="field-hint">
-                    WebP has no native DPI header and relies on optional EXIF metadata. Use JPEG or PNG for print labs.
-                  </span>
-                )}
-              </label>
+              <ExportFormatField
+                format={format}
+                disabled={exporting}
+                printDpiHint={printDpiHint}
+                onChange={handleFormatChange}
+              />
             )}
 
             <label className="field">Resize mode
@@ -1774,106 +1841,24 @@ export function ExportModal({
               </div>
             )}
 
-            {format !== "image/png" && (
-              <label className="field full">Quality ({quality}%)
-                <input type="range" min={10} max={100} value={quality} disabled={exporting} onChange={e => setQuality(Number(e.target.value))} />
-              </label>
-            )}
-
-            {format === "image/avif" && (
-              <div className="avif-encoder-panel">
-                {avifBackend === "wasm" && (
-                  <div className="avif-speed-row">
-                    <span className="avif-speed-label">Encoding speed</span>
-                    <div
-                      className="seg-toggle seg-toggle-3 avif-speed-toggle"
-                      role="group"
-                      aria-label="Encoding speed"
-                    >
-                      {(["fast", "balanced", "smallest"] as const).map(speedOption => (
-                        <button
-                          key={speedOption}
-                          type="button"
-                          className={avifSpeed === speedOption ? "active" : undefined}
-                          aria-pressed={avifSpeed === speedOption}
-                          disabled={exporting}
-                          onClick={() => setAvifSpeed(speedOption)}
-                        >
-                          {speedOption === "fast"
-                            ? "Fast"
-                            : speedOption === "balanced"
-                            ? "Balanced"
-                            : "Smallest"}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                <span className="field-hint">
-                  {avifBackend === "wasm"
-                    ? "On-device WASM encoder · runs in background worker"
-                    : avifBackend === "native"
-                    ? "Native browser encoder"
-                    : "Detecting AVIF encoder…"}
-                </span>
-              </div>
-            )}
-
-            <label className={`field${!targetSizeSupported ? " field-disabled" : ""}`}>Target file size (KB, optional)
-              <select
-                value={targetSizeSupported ? targetKb : ""}
-                disabled={!targetSizeSupported || exporting}
-                onChange={e => setTargetKb(e.target.value as ExportTargetKb)}
-              >
-                <option value="">No limit</option>
-                <option value="500">Under 500 KB</option>
-                <option value="1024">Under 1 MB</option>
-                <option value="2048">Under 2 MB</option>
-              </select>
-              {!targetSizeSupported && (
-                <span className="field-hint">
-                  Lossless PNG does not support size limits. Switch to JPEG or WebP.
-                </span>
-              )}
-            </label>
-
-            <label className="field">Background / Alpha
-              <select value={bgMode} disabled={exporting} onChange={e => setBgMode(e.target.value as ExportBgMode)}>
-                <option value="transparent" disabled={!transparencySupported}>
-                  {sourceHasTransparency ? "Preserve transparency" : "Keep rendered backdrop"}
-                </option>
-                <option value="white">White</option>
-                <option value="black">Black</option>
-                <option value="custom">Custom color</option>
-              </select>
-              {!transparencySupported && (
-                <span className="field-hint">
-                  JPEG does not support transparency. Transparent areas use a solid fill.
-                </span>
-              )}
-            </label>
-
-            {bgMode === "custom" && (
-              <label className="field">Custom color
-                <input type="color" value={customBg} disabled={exporting} onChange={e => setCustomBg(e.target.value)} />
-              </label>
-            )}
-
-            <label className="field full">Metadata policy
-              <select
-                aria-label="Metadata policy"
-                value={metadataPolicy}
-                disabled={exporting}
-                onChange={e => handleMetadataPolicyChange(e.target.value as MetadataPolicy)}
-              >
-                <option value="strip_gps">Strip GPS / Preserve Safe</option>
-                <option value="preserve_all">Preserve All Metadata</option>
-                <option value="strip_all">Strip All Metadata</option>
-              </select>
-              <span className="field-hint">
-                {formatMetadataPolicyDescription(metadataPolicy, format)}
-              </span>
-            </label>
+            <ExportOptionsFields
+              format={format}
+              quality={quality}
+              onQualityChange={setQuality}
+              avifSpeed={avifSpeed}
+              onAvifSpeedChange={setAvifSpeed}
+              avifBackend={avifBackend}
+              targetKb={targetKb}
+              onTargetKbChange={setTargetKb}
+              bgMode={bgMode}
+              onBgModeChange={setBgMode}
+              customBg={customBg}
+              onCustomBgChange={setCustomBg}
+              metadataPolicy={metadataPolicy}
+              onMetadataPolicyChange={handleMetadataPolicyChange}
+              disabled={exporting}
+              sourceHasTransparency={sourceHasTransparency}
+            />
 
             <label className="field full">Filename
               <input type="text" value={fileName} disabled={exporting} onChange={e => setFileName(e.target.value)} />

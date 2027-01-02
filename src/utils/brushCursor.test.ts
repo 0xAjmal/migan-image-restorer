@@ -73,11 +73,15 @@ describe("shouldShowBrushCursor", () => {
     pointerType: "mouse"
   };
 
-  it("returns true for Restore workspace with brush, eraser, clone, or heal and non-touch pointer", () => {
+  it("returns true for Restore workspace with brush, eraser, clone, heal, dodge, burn, or sponge and non-touch pointer", () => {
     expect(shouldShowBrushCursor(baseState)).toBe(true);
     expect(shouldShowBrushCursor({ ...baseState, tool: "eraser" })).toBe(true);
     expect(shouldShowBrushCursor({ ...baseState, tool: "clone" })).toBe(true);
     expect(shouldShowBrushCursor({ ...baseState, tool: "heal" })).toBe(true);
+    expect(shouldShowBrushCursor({ ...baseState, tool: "dodge" })).toBe(true);
+    expect(shouldShowBrushCursor({ ...baseState, tool: "burn" })).toBe(true);
+    expect(shouldShowBrushCursor({ ...baseState, tool: "sponge" })).toBe(true);
+    expect(shouldShowBrushCursor({ ...baseState, tool: "dodge", altDown: true })).toBe(true);
     expect(shouldShowBrushCursor({ ...baseState, tool: "clone", pickingSource: true })).toBe(false);
     expect(shouldShowBrushCursor({ ...baseState, tool: "heal", altDown: true })).toBe(false);
     expect(shouldShowBrushCursor({ ...baseState, pointerType: "pen" })).toBe(true);
@@ -156,6 +160,21 @@ describe("shouldShowBrushCursor", () => {
     ).toBe(false);
     expect(
       shouldShowBrushCursor({ ...baseState, workspace: "edit", editMaskTool: "brush", spaceDown: true })
+    ).toBe(false);
+  });
+
+  it("returns true for Enhance workspace when lensBlurBrushActive is true and false when inactive or blocked", () => {
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "enhance", lensBlurBrushActive: true })
+    ).toBe(true);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "enhance", lensBlurBrushActive: false })
+    ).toBe(false);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "enhance", lensBlurBrushActive: true, spaceDown: true })
+    ).toBe(false);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "enhance", lensBlurBrushActive: true, pointerType: "touch" })
     ).toBe(false);
   });
 });

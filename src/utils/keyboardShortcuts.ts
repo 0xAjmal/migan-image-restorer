@@ -11,13 +11,19 @@ export type EditorTool =
   | "hand"
   | "dustScratch"
   | "clone"
-  | "heal";
+  | "heal"
+  | "dodge"
+  | "burn"
+  | "sponge";
 export type ZoomShortcutAction = "in" | "out" | "fit" | "actual";
 export type CropShortcutAction =
   | "swap-orientation"
   | "cycle-guide-next"
   | "cycle-guide-prev"
   | "toggle-guide";
+export type EditCompareMode = "off" | "split" | "side" | "before";
+export type LiveEditCompareMode = "split" | "side";
+export type EditCompareShortcutAction = "toggle-live" | "cycle-layout";
 export type SingleKeyShortcutMode = "single" | "alt-shift" | "off";
 
 export const DEFAULT_SINGLE_KEY_SHORTCUT_MODE: SingleKeyShortcutMode = "single";
@@ -50,7 +56,10 @@ export const TOOL_SHORTCUT_KEYS: Record<EditorTool, string> = {
   hand: "H",
   dustScratch: "D",
   clone: "S",
-  heal: "J"
+  heal: "J",
+  dodge: "G",
+  burn: "U",
+  sponge: "P"
 };
 
 const KEY_TO_TOOL: Record<string, EditorTool> = {
@@ -64,7 +73,10 @@ const KEY_TO_TOOL: Record<string, EditorTool> = {
   h: "hand",
   d: "dustScratch",
   s: "clone",
-  j: "heal"
+  j: "heal",
+  g: "dodge",
+  u: "burn",
+  p: "sponge"
 };
 
 const CODE_TO_TOOL: Record<string, EditorTool> = {
@@ -77,7 +89,10 @@ const CODE_TO_TOOL: Record<string, EditorTool> = {
   KeyC: "colorRange",
   KeyH: "hand",
   KeyS: "clone",
-  KeyJ: "heal"
+  KeyJ: "heal",
+  KeyG: "dodge",
+  KeyU: "burn",
+  KeyP: "sponge"
 };
 
 function resolveShortcutStorage(storage?: ShortcutStorageLike | null): ShortcutStorageLike | null {
@@ -167,6 +182,8 @@ export type UndoRedoAction =
   | "redo-mask"
   | "undo-cutout"
   | "redo-cutout"
+  | "undo-overlay"
+  | "redo-overlay"
   | "undo-annotate"
   | "redo-annotate"
   | "undo-redact"
@@ -186,6 +203,10 @@ export interface UndoRedoRoutingContext {
   cutoutActive?: boolean;
   cutoutCommandIdx?: number;
   cutoutCommandCount?: number;
+  overlayActive?: boolean;
+  overlayHistoryIdx?: number;
+  overlayHistoryCount?: number;
+  overlayHasDrafts?: boolean;
   annotateActive?: boolean;
   annotateHistoryIdx?: number;
   annotateHistoryCount?: number;
@@ -200,7 +221,7 @@ export interface UndoRedoRoutingContext {
 }
 
 export function isRetouchTool(tool?: EditorTool): boolean {
-  return tool === "clone" || tool === "heal";
+  return tool === "clone" || tool === "heal" || tool === "dodge" || tool === "burn" || tool === "sponge";
 }
 
 export function isEditableTarget(el: Element | null | undefined): boolean {
@@ -305,6 +326,44 @@ export function resolveBeforeAfterShortcut(
   return false;
 }
 
+export function resolveEditCompareShortcut(
+  e: KeyEventLike,
+  mode: SingleKeyShortcutMode = DEFAULT_SINGLE_KEY_SHORTCUT_MODE
+): EditCompareShortcutAction | null {
+  if (!matchesCharacterShortcutMode(e, mode)) return null;
+  const key = e.key.toLowerCase();
+  if (key === "y" || (mode === "alt-shift" && e.code === "KeyY")) {
+    if (mode === "single" && e.shiftKey) {
+      return "cycle-layout";
+    }
+    return "toggle-live";
+  }
+  return null;
+}
+
+export function toggleLiveEditCompareMode(
+  current: EditCompareMode,
+  lastLive: LiveEditCompareMode = "split"
+): EditCompareMode {
+  if (current === "split" || current === "side") {
+    return "off";
+  }
+  return lastLive;
+}
+
+export function cycleLiveEditCompareLayout(
+  current: EditCompareMode
+): LiveEditCompareMode {
+  return current === "side" ? "split" : "side";
+}
+
+export function toggleBeforeEditCompareMode(
+  current: EditCompareMode,
+  previousNonBefore: Exclude<EditCompareMode, "before"> = "off"
+): EditCompareMode {
+  return current === "before" ? previousNonBefore : "before";
+}
+
 export function resolveCropShortcut(
   e: KeyEventLike,
   mode: SingleKeyShortcutMode = DEFAULT_SINGLE_KEY_SHORTCUT_MODE
@@ -357,8 +416,18 @@ export function resolveUndoRedoAction(
     return "none";
   }
   if (ctx.workspace === "edit") {
-    const hasStageDrafts = Boolean(ctx.annotateHasDrafts || ctx.redactHasDrafts);
-    if (ctx.annotateActive) {
+    const hasStageDrafts = Boolean(ctx.annotateHasDrafts || ctx.redactHasDrafts || ctx.overlayHasDrafts);
+    if (ctx.overlayActive) {
+      const idx = ctx.overlayHistoryIdx ?? 0;
+      const count = ctx.overlayHistoryCount ?? 0;
+      if (direction === "undo") {
+        if (idx > 0) return "undo-overlay";
+        if (hasStageDrafts) return "none";
+      } else {
+        if (idx >= 0 && idx < count - 1) return "redo-overlay";
+        if (hasStageDrafts) return "none";
+      }
+    } else if (ctx.annotateActive) {
       const idx = ctx.annotateHistoryIdx ?? 0;
       const count = ctx.annotateHistoryCount ?? 0;
       if (direction === "undo") {
@@ -415,7 +484,6 @@ export interface ExportShortcutContext {
   showProjectsDrawer?: boolean;
   textActive?: boolean;
   pendingSwitch?: boolean;
-  pendingWorkspaceTab?: boolean;
 }
 
 export function isExportShortcut(e: KeyEventLike): boolean {
@@ -434,10 +502,53 @@ export function canTriggerExportShortcut(ctx: ExportShortcutContext): boolean {
     ctx.showExport ||
     ctx.showProjectsDrawer ||
     ctx.textActive ||
-    ctx.pendingSwitch ||
-    ctx.pendingWorkspaceTab
+    ctx.pendingSwitch
   ) {
     return false;
   }
   return true;
+}
+
+export type OverlayKeyboardAction =
+  | { type: "nudge"; dx: number; dy: number }
+  | { type: "scale"; deltaPercent: number }
+  | { type: "delete" };
+
+export const OVERLAY_SCALE_STEP_PERCENT = 5;
+
+/**
+ * Resolves keyboard shortcuts for the currently selected staged Image Overlay:
+ * - Arrow keys: nudge by 1 px (Shift + Arrow: 10 px)
+ * - `+` / `=` / NumpadAdd: scale up by 5%
+ * - `-` / `_` / NumpadSubtract: scale down by 5%
+ * - `Delete` / `Backspace`: remove selected overlay
+ *
+ * Guarded by `isEditableTarget(activeElement)` and modifier keys so inputs
+ * and range sliders are never hijacked.
+ */
+export function resolveOverlayKeyboardAction(
+  e: KeyEventLike,
+  activeElement?: Element | null
+): OverlayKeyboardAction | null {
+  if (isEditableTarget(activeElement)) return null;
+  if (hasShortcutModifier(e)) return null;
+
+  const step = e.shiftKey ? 10 : 1;
+  if (e.key === "ArrowLeft") return { type: "nudge", dx: -step, dy: 0 };
+  if (e.key === "ArrowRight") return { type: "nudge", dx: step, dy: 0 };
+  if (e.key === "ArrowUp") return { type: "nudge", dx: 0, dy: -step };
+  if (e.key === "ArrowDown") return { type: "nudge", dx: 0, dy: step };
+
+  if (e.key === "+" || e.key === "=" || e.code === "NumpadAdd") {
+    return { type: "scale", deltaPercent: OVERLAY_SCALE_STEP_PERCENT };
+  }
+  if (e.key === "-" || e.key === "_" || e.code === "NumpadSubtract") {
+    return { type: "scale", deltaPercent: -OVERLAY_SCALE_STEP_PERCENT };
+  }
+
+  if (e.key === "Delete" || e.key === "Backspace") {
+    return { type: "delete" };
+  }
+
+  return null;
 }
