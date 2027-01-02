@@ -691,6 +691,14 @@ export function GenerateWorkspace({
   const [confirmingClearHistory, setConfirmingClearHistory] = useState<boolean>(false);
   const [historySavedLocally, setHistorySavedLocally] = useState<boolean>(true);
   const [storageNotice, setStorageNotice] = useState<string | null>(null);
+  const [genZoom, setGenZoom] = useState<number>(1);
+  const adjustGenZoom = useCallback((delta: number) => {
+    setGenZoom(prev => {
+      const next = Math.round((prev + delta) * 100) / 100;
+      return Math.max(0.5, Math.min(4, next));
+    });
+  }, []);
+  const resetGenZoom = useCallback(() => setGenZoom(1), []);
 
   const workerRef = useRef<Worker | null>(null);
   const reqIdRef = useRef<number>(0);
@@ -1451,6 +1459,39 @@ export function GenerateWorkspace({
             <span>{headerInfo.title}</span>
             <div className="head-right">
               <span>{headerInfo.metaText}</span>
+              {selectedItem && (
+                <div className="zoom-pill gen-zoom-pill" role="group" aria-label="Preview zoom">
+                  <button
+                    type="button"
+                    className="zoom-btn"
+                    onClick={() => adjustGenZoom(-0.25)}
+                    disabled={genZoom <= 0.5}
+                    aria-label="Zoom out"
+                    title="Zoom out"
+                  >
+                    −
+                  </button>
+                  <button
+                    type="button"
+                    className="zoom-readout"
+                    onClick={resetGenZoom}
+                    aria-label={`Reset zoom (${Math.round(genZoom * 100)}%)`}
+                    title="Reset zoom to fit (100%)"
+                  >
+                    {Math.round(genZoom * 100)}%
+                  </button>
+                  <button
+                    type="button"
+                    className="zoom-btn"
+                    onClick={() => adjustGenZoom(0.25)}
+                    disabled={genZoom >= 4}
+                    aria-label="Zoom in"
+                    title="Zoom in"
+                  >
+                    +
+                  </button>
+                </div>
+              )}
               {canShowGrid && (
                 <div
                   className="generate-view-toggle"
@@ -1661,6 +1702,7 @@ export function GenerateWorkspace({
                         src={selectedItem.objectUrl}
                         alt={`${selectedItem.prompt}, Seed ${selectedItem.seed}`}
                         className="generate-focus-img"
+                        style={genZoom !== 1 ? { transform: `scale(${genZoom})`, transformOrigin: "center center" } : undefined}
                       />
                       <span className="generate-tile-badge">Seed {selectedItem.seed}</span>
                     </button>
@@ -1670,6 +1712,7 @@ export function GenerateWorkspace({
                         src={selectedItem.objectUrl}
                         alt={`${selectedItem.prompt}, Seed ${selectedItem.seed}`}
                         className="generate-focus-img"
+                        style={genZoom !== 1 ? { transform: `scale(${genZoom})`, transformOrigin: "center center" } : undefined}
                       />
                       <span className="generate-tile-badge">Seed {selectedItem.seed}</span>
                     </>
@@ -1958,7 +2001,7 @@ export function GenerateWorkspace({
                 if (promptError) setPromptError(null);
               }}
               onKeyDown={handlePromptKeyDown}
-              rows={3}
+              rows={2}
               placeholder="Describe the image to generate..."
               disabled={running}
             />

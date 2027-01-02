@@ -41,6 +41,7 @@ const CUTOUT_CANVAS_CATEGORY_TABS = [
 
 const ImportOptionsModal = lazy(() => import("./components/ImportOptionsModal"));
 import {
+  APP_BRAND_NAME,
   APP_BRAND_UPPERCASE,
   APP_FOOTER_COPY,
   ENHANCE_MODE_ORDER,
@@ -705,6 +706,109 @@ function isTonalBrushTool(t: Tool): t is TonalBrushTool {
   return t === "dodge" || t === "burn" || t === "sponge";
 }
 type EditSection = "crop" | "resize" | "rotate" | "lens" | "color" | "text" | "overlay" | "frame" | "annotate" | "redact";
+
+const EDIT_SECTION_META: ReadonlyArray<{ id: EditSection; label: string; fullName: string }> = [
+  { id: "crop", label: "Crop", fullName: "Crop" },
+  { id: "resize", label: "Resize", fullName: "Resize" },
+  { id: "rotate", label: "Rotate", fullName: "Rotate & Perspective" },
+  { id: "lens", label: "Lens", fullName: "Lens Correction" },
+  { id: "color", label: "Color", fullName: "Color & Tone" },
+  { id: "text", label: "Text", fullName: "Text on Image" },
+  { id: "overlay", label: "Overlay", fullName: "Image Overlay" },
+  { id: "frame", label: "Frame", fullName: "Frame" },
+  { id: "annotate", label: "Draw", fullName: "Annotate" },
+  { id: "redact", label: "Redact", fullName: "Redact" }
+];
+
+function EditSectionIcon({ section }: { section: EditSection }) {
+  const props = {
+    width: 14,
+    height: 14,
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.9,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": true as const
+  };
+  switch (section) {
+    case "crop":
+      return (
+        <svg {...props}>
+          <path d="M6 2v14a2 2 0 0 0 2 2h14" />
+          <path d="M18 22V8a2 2 0 0 0-2-2H2" />
+        </svg>
+      );
+    case "resize":
+      return (
+        <svg {...props}>
+          <polyline points="15 3 21 3 21 9" />
+          <polyline points="9 21 3 21 3 15" />
+          <line x1="21" y1="3" x2="14" y2="10" />
+          <line x1="3" y1="21" x2="10" y2="14" />
+        </svg>
+      );
+    case "rotate":
+      return (
+        <svg {...props}>
+          <path d="M21 12a9 9 0 1 1-3-6.7L21 8" />
+          <polyline points="21 3 21 8 16 8" />
+        </svg>
+      );
+    case "lens":
+      return (
+        <svg {...props}>
+          <circle cx="12" cy="12" r="9" />
+          <circle cx="12" cy="12" r="4" />
+          <line x1="12" y1="3" x2="12" y2="8" />
+        </svg>
+      );
+    case "color":
+      return (
+        <svg {...props}>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case "text":
+      return (
+        <svg {...props}>
+          <polyline points="4 7 4 4 20 4 20 7" />
+          <line x1="12" y1="4" x2="12" y2="20" />
+          <line x1="9" y1="20" x2="15" y2="20" />
+        </svg>
+      );
+    case "overlay":
+      return (
+        <svg {...props}>
+          <rect x="3" y="3" width="13" height="13" rx="2" />
+          <rect x="8" y="8" width="13" height="13" rx="2" />
+        </svg>
+      );
+    case "frame":
+      return (
+        <svg {...props}>
+          <rect x="3" y="3" width="18" height="18" rx="2" />
+          <rect x="7" y="7" width="10" height="10" rx="1" />
+        </svg>
+      );
+    case "annotate":
+      return (
+        <svg {...props}>
+          <path d="M12 19l7-7 3 3-7 7-3-3Z" />
+          <path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5Z" />
+        </svg>
+      );
+    case "redact":
+      return (
+        <svg {...props}>
+          <rect x="3" y="3" width="18" height="18" rx="2" />
+          <path d="M3 9h18M3 15h18M9 3v18M15 3v18" />
+        </svg>
+      );
+  }
+}
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
 type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | "snapshot" | null;
@@ -1402,6 +1506,44 @@ export default function App() {
   const [dimensions, setDimensions] = useState("");
   const [imgInfo, setImgInfo] = useState("");
   const [sourceMetadata, setSourceMetadata] = useState<ExtractedMetadata | null>(null);
+  const [installPromptEvent, setInstallPromptEvent] = useState<{
+    prompt: () => Promise<void>;
+    userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+  } | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (window.matchMedia?.("(display-mode: standalone)").matches) return;
+    const onBeforeInstallPrompt = (e: Event) => {
+      e.preventDefault();
+      setInstallPromptEvent(
+        e as unknown as {
+          prompt: () => Promise<void>;
+          userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+        }
+      );
+    };
+    const onAppInstalled = () => setInstallPromptEvent(null);
+    window.addEventListener("beforeinstallprompt", onBeforeInstallPrompt);
+    window.addEventListener("appinstalled", onAppInstalled);
+    return () => {
+      window.removeEventListener("beforeinstallprompt", onBeforeInstallPrompt);
+      window.removeEventListener("appinstalled", onAppInstalled);
+    };
+  }, []);
+
+  const handleInstallApp = useCallback(async () => {
+    if (!installPromptEvent) return;
+    try {
+      await installPromptEvent.prompt();
+      const choice = await installPromptEvent.userChoice;
+      if (choice.outcome === "accepted") {
+        setInstallPromptEvent(null);
+      }
+    } catch {
+      setInstallPromptEvent(null);
+    }
+  }, [installPromptEvent]);
   const [metadataPolicy, setMetadataPolicy] = useState<MetadataPolicy>(DEFAULT_METADATA_POLICY);
   const [showMetadataInspector, setShowMetadataInspector] = useState(false);
   const metadataAnchorRef = useRef<HTMLDivElement>(null);
@@ -17041,7 +17183,7 @@ export default function App() {
       editSection: activeEditSection,
       enhanceMode
     });
-    document.title = seo.title;
+    document.title = APP_BRAND_NAME;
     const metaDesc = document.querySelector('meta[name="description"]');
     if (metaDesc) {
       metaDesc.setAttribute("content", seo.description);
@@ -17252,33 +17394,53 @@ export default function App() {
             aria-label="Workspace modes"
             onScroll={updateNavScrollState}
           >
-            {(["restore", "edit", "expand", "enhance", "cutout", "generate", "batch", "collage"] as WorkspaceTab[]).map(tab => {
-              const showEditPendingDot = tab === "edit" && hasPendingEditAdjustments;
-              return (
-                <button
-                  key={tab}
-                  className={`nav-tab ${workspace === tab ? "active" : ""}`}
-                  onClick={() => requestWorkspaceSwitch(tab)}
-                  onFocus={event => {
-                    const nav = navTabsRef.current;
-                    if (nav && nav.scrollWidth > nav.clientWidth + 2) {
-                      event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-                      updateNavScrollState();
-                    }
-                  }}
-                  disabled={anyBusy}
-                  title={showEditPendingDot ? "Edit (unapplied Color & Tone adjustments)" : undefined}
-                >
-                  {getWorkspaceTabLabel(tab)}
-                  {showEditPendingDot && (
-                    <>
-                      <span className="nav-tab-dot" aria-hidden="true" />
-                      <span className="sr-only"> (unapplied adjustments)</span>
-                    </>
-                  )}
-                </button>
-              );
-            })}
+            <div className="nav-group-studio" role="group" aria-label="Studio tools">
+              {(["restore", "edit", "expand", "enhance", "cutout"] as WorkspaceTab[]).map(tab => {
+                const showEditPendingDot = tab === "edit" && hasPendingEditAdjustments;
+                return (
+                  <button
+                    key={tab}
+                    className={`nav-tab ${workspace === tab ? "active" : ""}`}
+                    onClick={() => requestWorkspaceSwitch(tab)}
+                    onFocus={event => {
+                      const nav = navTabsRef.current;
+                      if (nav && nav.scrollWidth > nav.clientWidth + 2) {
+                        event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+                        updateNavScrollState();
+                      }
+                    }}
+                    disabled={anyBusy}
+                    title={showEditPendingDot ? "Edit (unapplied Color & Tone adjustments)" : undefined}
+                  >
+                    {getWorkspaceTabLabel(tab)}
+                    {showEditPendingDot && (
+                      <>
+                        <span className="nav-tab-dot" aria-hidden="true" />
+                        <span className="sr-only"> (unapplied adjustments)</span>
+                      </>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            <span className="nav-tabs-divider" aria-hidden="true" />
+            {(["generate", "batch", "collage"] as WorkspaceTab[]).map(tab => (
+              <button
+                key={tab}
+                className={`nav-tab ${workspace === tab ? "active" : ""}`}
+                onClick={() => requestWorkspaceSwitch(tab)}
+                onFocus={event => {
+                  const nav = navTabsRef.current;
+                  if (nav && nav.scrollWidth > nav.clientWidth + 2) {
+                    event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+                    updateNavScrollState();
+                  }
+                }}
+                disabled={anyBusy}
+              >
+                {getWorkspaceTabLabel(tab)}
+              </button>
+            ))}
           </nav>
           <span
             className={`nav-tabs-fade nav-tabs-fade--left${navScrollState.canScrollLeft ? " visible" : ""}`}
@@ -17294,6 +17456,21 @@ export default function App() {
           </span>
         </div>
         <div className="topbar-right">
+          {installPromptEvent && (
+            <button
+              type="button"
+              className="subtle small-btn install-app-btn"
+              onClick={() => void handleInstallApp()}
+              title="Install Kroma Studio as a standalone app"
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 3v12" />
+                <path d="m7 10 5 5 5-5" />
+                <path d="M5 21h14" />
+              </svg>
+              <span>Install App</span>
+            </button>
+          )}
           {(() => {
             const helpHint = formatCharacterShortcutHint("?", singleKeyShortcutMode);
             return (
@@ -17760,7 +17937,12 @@ export default function App() {
                         {sourceMetadata?.summary.hasGps && (
                           <span className="metadata-trigger-dot" aria-hidden="true" />
                         )}
-                        Metadata
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <circle cx="12" cy="12" r="9" />
+                          <line x1="12" y1="11" x2="12" y2="16" />
+                          <circle cx="12" cy="8" r="0.7" fill="currentColor" />
+                        </svg>
+                        <span>Metadata</span>
                       </button>
                       {showMetadataInspector && (
                         <div
@@ -17957,7 +18139,12 @@ export default function App() {
                         {sourceMetadata?.summary.hasGps && (
                           <span className="metadata-trigger-dot" aria-hidden="true" />
                         )}
-                        Metadata
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <circle cx="12" cy="12" r="9" />
+                          <line x1="12" y1="11" x2="12" y2="16" />
+                          <circle cx="12" cy="8" r="0.7" fill="currentColor" />
+                        </svg>
+                        <span>Metadata</span>
                       </span>
                     </button>
                     <button
@@ -20068,7 +20255,34 @@ export default function App() {
                   </div>
                 )}
                 <div className="insp-scroll" ref={editInspScrollRef} tabIndex={0} role="region" aria-label="Edit inspector controls">
-                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.crop = el; }}>
+                <div className="insp-section edit-nav-section">
+                  <div className="insp-title">Tools</div>
+                  <div className="tool-pills edit-section-grid" role="tablist" aria-label="Edit tools">
+                    {EDIT_SECTION_META.map(sec => {
+                      const isActive = activeEditSection === sec.id;
+                      return (
+                        <button
+                          key={sec.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={isActive}
+                          aria-label={sec.fullName}
+                          title={sec.fullName}
+                          className={`tool-btn tool-btn-compact${isActive ? " active" : ""}`}
+                          onClick={() => {
+                            if (activeEditSection !== sec.id) {
+                              toggleEditSection(sec.id);
+                            }
+                          }}
+                        >
+                          <EditSectionIcon section={sec.id} />
+                          <span className="tool-btn-compact-label">{sec.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className={`insp-section accordion-card edit-section-card${activeEditSection === "crop" ? " is-active" : " is-hidden"}`} ref={el => { editSectionCardRefs.current.crop = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -20235,7 +20449,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.resize = el; }}>
+                <div className={`insp-section accordion-card edit-section-card${activeEditSection === "resize" ? " is-active" : " is-hidden"}`} ref={el => { editSectionCardRefs.current.resize = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -20299,7 +20513,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.rotate = el; }}>
+                <div className={`insp-section accordion-card edit-section-card${activeEditSection === "rotate" ? " is-active" : " is-hidden"}`} ref={el => { editSectionCardRefs.current.rotate = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -20484,7 +20698,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.lens = el; }}>
+                <div className={`insp-section accordion-card edit-section-card${activeEditSection === "lens" ? " is-active" : " is-hidden"}`} ref={el => { editSectionCardRefs.current.lens = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -20641,7 +20855,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.color = el; }}>
+                <div className={`insp-section accordion-card edit-section-card${activeEditSection === "color" ? " is-active" : " is-hidden"}`} ref={el => { editSectionCardRefs.current.color = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -21359,7 +21573,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.text = el; }}>
+                <div className={`insp-section accordion-card edit-section-card${activeEditSection === "text" ? " is-active" : " is-hidden"}`} ref={el => { editSectionCardRefs.current.text = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -21402,7 +21616,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.overlay = el; }}>
+                <div className={`insp-section accordion-card edit-section-card${activeEditSection === "overlay" ? " is-active" : " is-hidden"}`} ref={el => { editSectionCardRefs.current.overlay = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -21753,7 +21967,7 @@ export default function App() {
                   })()}
                 </div>
 
-                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.frame = el; }}>
+                <div className={`insp-section accordion-card edit-section-card${activeEditSection === "frame" ? " is-active" : " is-hidden"}`} ref={el => { editSectionCardRefs.current.frame = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -21775,7 +21989,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.annotate = el; }}>
+                <div className={`insp-section accordion-card edit-section-card${activeEditSection === "annotate" ? " is-active" : " is-hidden"}`} ref={el => { editSectionCardRefs.current.annotate = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -21959,7 +22173,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.redact = el; }}>
+                <div className={`insp-section accordion-card edit-section-card${activeEditSection === "redact" ? " is-active" : " is-hidden"}`} ref={el => { editSectionCardRefs.current.redact = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
