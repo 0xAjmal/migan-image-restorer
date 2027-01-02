@@ -1141,6 +1141,14 @@ export default function App() {
   const urlSyncReadyRef = useRef(false);
 
   const [workspace, setWorkspace] = useState<WorkspaceTab>(initialRouteCmd?.workspace ?? "restore");
+  const [generateVisited, setGenerateVisited] = useState<boolean>(
+    () => (initialRouteCmd?.workspace ?? "restore") === "generate"
+  );
+  useEffect(() => {
+    if (workspace === "generate") {
+      setGenerateVisited(true);
+    }
+  }, [workspace]);
   const [stageDragOver, setStageDragOver] = useState(false);
   const [loadingSampleId, setLoadingSampleId] = useState<string | null>(null);
   const [loadingUrl, setLoadingUrl] = useState(false);
@@ -16711,23 +16719,30 @@ export default function App() {
           />
         )}
 
-        {workspace === "generate" && (
-          <GenerateWorkspace
-            defaultEngine={engine}
-            refreshToken={generateCacheRefreshToken}
-            externalBusy={anyBusy}
-            onDownloadModel={downloadModel}
-            onCancelDownload={cancelModelDownload}
-            onModelCacheUpdated={() => {
-              setModelCacheRefreshToken(t => t + 1);
-              setGenerateCacheRefreshToken(t => t + 1);
-            }}
-            onHandoffToWorkspace={(file, targetTab) => {
-              if (openImage(file, false, targetTab)) {
-                applyWorkspaceHandoffTarget(targetTab);
-              }
-            }}
-          />
+        {(generateVisited || workspace === "generate") && (
+          <div
+            className="generate-workspace-host"
+            data-testid="generate-workspace-host"
+            style={{ display: workspace === "generate" ? "contents" : "none" }}
+            inert={workspace !== "generate" || showProjectsDrawer}
+          >
+            <GenerateWorkspace
+              defaultEngine={engine}
+              refreshToken={generateCacheRefreshToken}
+              externalBusy={anyBusy}
+              onDownloadModel={downloadModel}
+              onCancelDownload={cancelModelDownload}
+              onModelCacheUpdated={() => {
+                setModelCacheRefreshToken(t => t + 1);
+                setGenerateCacheRefreshToken(t => t + 1);
+              }}
+              onHandoffToWorkspace={(file, targetTab) => {
+                if (openImage(file, false, targetTab)) {
+                  applyWorkspaceHandoffTarget(targetTab);
+                }
+              }}
+            />
+          </div>
         )}
 
         {/* Main Studio Grid: Canvas (left) + Inspector Sidebar (right) — kept mounted to preserve single-image refs */}
