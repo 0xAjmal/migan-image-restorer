@@ -246,12 +246,112 @@ export function matchPresetSelection(
   return "custom";
 }
 
+export type PrintDpiHeaderBehavior = "jfif" | "phys" | "exif_optional" | "none";
+
+export interface ExportFormatCapabilities {
+  readonly label: string;
+  readonly supportsTransparency: boolean;
+  readonly supportsTargetSize: boolean;
+  readonly supportsEmbeddedMetadata: boolean;
+  readonly printDpiHeader: PrintDpiHeaderBehavior;
+}
+
+export const EXPORT_FORMATS: ReadonlyArray<ExportFormat> = Object.freeze([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/avif"
+]);
+
+export const EXPORT_FORMAT_CAPABILITIES: Readonly<Record<ExportFormat, ExportFormatCapabilities>> = Object.freeze({
+  "image/png": Object.freeze({
+    label: "PNG",
+    supportsTransparency: true,
+    supportsTargetSize: false,
+    supportsEmbeddedMetadata: true,
+    printDpiHeader: "phys"
+  }),
+  "image/jpeg": Object.freeze({
+    label: "JPEG",
+    supportsTransparency: false,
+    supportsTargetSize: true,
+    supportsEmbeddedMetadata: true,
+    printDpiHeader: "jfif"
+  }),
+  "image/webp": Object.freeze({
+    label: "WebP",
+    supportsTransparency: true,
+    supportsTargetSize: true,
+    supportsEmbeddedMetadata: true,
+    printDpiHeader: "exif_optional"
+  }),
+  "image/avif": Object.freeze({
+    label: "AVIF",
+    supportsTransparency: true,
+    supportsTargetSize: true,
+    supportsEmbeddedMetadata: false,
+    printDpiHeader: "none"
+  })
+});
+
+export function getExportFormatCapabilities(format: ExportFormat): ExportFormatCapabilities {
+  return EXPORT_FORMAT_CAPABILITIES[format];
+}
+
 export function isTargetSizeSupported(format: ExportFormat): boolean {
-  return format !== "image/png";
+  return EXPORT_FORMAT_CAPABILITIES[format].supportsTargetSize;
 }
 
 export function isTransparencySupported(format: ExportFormat): boolean {
-  return format !== "image/jpeg";
+  return EXPORT_FORMAT_CAPABILITIES[format].supportsTransparency;
+}
+
+export function isEmbeddedMetadataSupported(format: ExportFormat): boolean {
+  return EXPORT_FORMAT_CAPABILITIES[format].supportsEmbeddedMetadata;
+}
+
+export function getTargetSizeSupportedFormats(): ExportFormat[] {
+  return EXPORT_FORMATS.filter(isTargetSizeSupported);
+}
+
+export function formatTargetSizeSupportedFormatsList(): string {
+  const labels = getTargetSizeSupportedFormats().map(fmt => EXPORT_FORMAT_CAPABILITIES[fmt].label);
+  if (labels.length === 0) return "";
+  if (labels.length === 1) return labels[0];
+  if (labels.length === 2) return `${labels[0]} or ${labels[1]}`;
+  return `${labels.slice(0, -1).join(", ")}, or ${labels[labels.length - 1]}`;
+}
+
+export function getPrintDpiHint(format: ExportFormat): string | null {
+  const capabilities = EXPORT_FORMAT_CAPABILITIES[format];
+  if (capabilities.printDpiHeader === "exif_optional") {
+    return `${capabilities.label} has no native DPI header and relies on optional EXIF metadata. Use JPEG or PNG for print labs.`;
+  }
+  if (capabilities.printDpiHeader === "none") {
+    return `${capabilities.label} has no embedded DPI header. Use JPEG or PNG for print labs.`;
+  }
+  return null;
+}
+
+export function resolveEffectiveBgMode<T extends ExportBgMode>(
+  format: ExportFormat,
+  bgMode: T
+): T {
+  return !isTransparencySupported(format) && bgMode === "transparent"
+    ? ("white" as T)
+    : bgMode;
+}
+
+export function resolveEffectiveBgColor(
+  format: ExportFormat,
+  bgMode: ExportBgMode,
+  customBg: string
+): string {
+  const effectiveMode = resolveEffectiveBgMode(format, bgMode);
+  if (effectiveMode === "transparent") return "transparent";
+  if (effectiveMode === "white") return "#ffffff";
+  if (effectiveMode === "black") return "#000000";
+  return customBg;
 }
 
 export function normalizeExportOptionsForFormat<T extends ExportBgMode>(
@@ -259,9 +359,6 @@ export function normalizeExportOptionsForFormat<T extends ExportBgMode>(
   options: { targetKb: string; bgMode: T }
 ): { targetKb: string; bgMode: T } {
   const targetKb = isTargetSizeSupported(format) ? options.targetKb : "";
-  const bgMode: T =
-    !isTransparencySupported(format) && options.bgMode === "transparent"
-      ? ("white" as T)
-      : options.bgMode;
+  const bgMode = resolveEffectiveBgMode(format, options.bgMode);
   return { targetKb, bgMode };
 }
