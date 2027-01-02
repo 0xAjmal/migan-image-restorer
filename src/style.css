@@ -3735,9 +3735,52 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   opacity: 0.45;
 }
 
+.collage-tray-item.overflow {
+  border-color: var(--border-warning);
+}
+
+.collage-tray-item.overflow .collage-tray-thumb {
+  opacity: 0.42;
+  filter: grayscale(0.45);
+}
+
+.collage-tray-overflow-badge {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  font-family: 'DM Mono', monospace;
+  letter-spacing: 0.02em;
+  background: var(--surface-warning);
+  color: var(--text-warning);
+  border: 1px solid var(--border-warning);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.collage-tray-overflow-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--surface-warning);
+  border: 1px solid var(--border-warning);
+  color: var(--text-warning);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.collage-tray-switch-btn {
+  flex-shrink: 0;
+}
+
 .collage-tray-select {
   display: inline-flex;
   align-items: center;
+  gap: 6px;
   border-radius: 6px;
 }
 

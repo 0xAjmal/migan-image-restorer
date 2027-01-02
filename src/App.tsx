@@ -378,9 +378,15 @@ import {
 } from "./utils/fileImport";
 import {
   decodeImageFile,
+  getBatchDefaultImportOptions,
   OversizedImageError,
   type ImageImportOptions
 } from "./utils/imageDecoder";
+import {
+  COLLAGE_CLEAR_UNDO_MS,
+  releaseCollageUndoSnapshot,
+  type CollageClearUndoSnapshot
+} from "./utils/collageUndo";
 import { getPrimaryModifierLabel } from "./utils/platform";
 import {
   applyCanvasAdjustments,
@@ -1531,6 +1537,10 @@ export default function App() {
   const [addingToCollage, setAddingToCollage] = useState(false);
   const collageFileRef = useRef<HTMLInputElement | null>(null);
   const collageProxiesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const collageClearUndoRef = useRef<CollageClearUndoSnapshot<CollageWorkspaceItem> | null>(null);
+  const collageClearUndoTimerRef = useRef<number | null>(null);
+  const collageClearUndoIdRef = useRef(0);
+  const [collageClearUndo, setCollageClearUndo] = useState<{ id: number; count: number } | null>(null);
   const handleOpenCollageExportRef = useRef<() => Promise<void>>(async () => {});
 
   // Edit Annotate states
@@ -3991,6 +4001,21 @@ export default function App() {
         }
         batchRemoveUndoRef.current = null;
       }
+      if (collageClearUndoTimerRef.current !== null) {
+        window.clearTimeout(collageClearUndoTimerRef.current);
+        collageClearUndoTimerRef.current = null;
+      }
+      if (collageClearUndoRef.current) {
+        releaseCollageUndoSnapshot(collageClearUndoRef.current);
+        collageClearUndoRef.current = null;
+      }
+      for (const proxy of collageProxiesRef.current.values()) {
+        releaseCanvas(proxy);
+      }
+      collageProxiesRef.current.clear();
+      for (const item of collageItemsRef.current) {
+        if (item.thumbUrl) URL.revokeObjectURL(item.thumbUrl);
+      }
     };
   }, [disposeCutoutPreviewContext, disposePreviewContext]);
 
@@ -5873,6 +5898,19 @@ export default function App() {
     setMessage("Image overlay stage cleared.");
   }
 
+  function finalizeCollageClearUndo(releaseResources: boolean) {
+    if (collageClearUndoTimerRef.current !== null) {
+      window.clearTimeout(collageClearUndoTimerRef.current);
+      collageClearUndoTimerRef.current = null;
+    }
+    const pending = collageClearUndoRef.current;
+    if (pending && releaseResources) {
+      releaseCollageUndoSnapshot(pending);
+    }
+    collageClearUndoRef.current = null;
+    setCollageClearUndo(null);
+  }
+
   async function addCollageFiles(fileList: FileList | File[]) {
     const existingCount = collageItemsRef.current.length;
     const remainingSlots = COLLAGE_MAX_IMAGES - existingCount;
@@ -5880,12 +5918,10 @@ export default function App() {
       setMessage(`Collage tray is full (maximum ${COLLAGE_MAX_IMAGES} images). Remove an image to add more.`);
       return;
     }
-    const candidates = Array.from(fileList).filter(f =>
-      /^image\/(png|jpeg|jpg|webp|bmp)$/i.test(f.type) || /\.(png|jpe?g|webp|bmp)$/i.test(f.name)
-    );
+    const candidates = Array.from(fileList).filter(isSupportedImageFile);
     if (candidates.length === 0) {
       setStatus("error");
-      setMessage("Please add PNG, JPEG, WebP, or BMP images to the collage.");
+      setMessage("Please add supported image files (PNG, JPG, WebP, BMP, RAW, TIFF, or SVG) to the collage.");
       return;
     }
 
@@ -5894,27 +5930,41 @@ export default function App() {
     const added: CollageWorkspaceItem[] = [];
 
     for (const file of toProcess) {
-      let decoded: HTMLCanvasElement | null = null;
+      let decodedCanvas: HTMLCanvasElement | null = null;
+      let proxyCanvas: HTMLCanvasElement | null = null;
       try {
-        decoded = await decodeBlobToCanvas(file);
-        const natW = decoded.width;
-        const natH = decoded.height;
+        const importKind = classifyImageFile(file) ?? "native";
+        const decoded = await decodeImageFile(file, {
+          ...getBatchDefaultImportOptions(importKind),
+          maxPixels: MAX_SOURCE_PIXELS
+        });
+        decodedCanvas = decoded.canvas;
+        const natW = decoded.sourceWidth;
+        const natH = decoded.sourceHeight;
         const proxyDims = computeCollageProxyDimensions(natW, natH, totalAfter, MAX_SOURCE_PIXELS);
-        const proxyCanvas = document.createElement("canvas");
+        proxyCanvas = document.createElement("canvas");
         proxyCanvas.width = proxyDims.width;
         proxyCanvas.height = proxyDims.height;
         const pctx = proxyCanvas.getContext("2d");
         if (pctx) {
           pctx.imageSmoothingEnabled = true;
           pctx.imageSmoothingQuality = "high";
-          pctx.drawImage(decoded, 0, 0, proxyDims.width, proxyDims.height);
+          pctx.drawImage(decodedCanvas, 0, 0, proxyDims.width, proxyDims.height);
         }
-        releaseCanvas(decoded);
-        decoded = null;
+        releaseCanvas(decodedCanvas);
+        decodedCanvas = null;
+
+        let thumbUrl: string;
+        if (decoded.kind !== "native") {
+          const thumbBlob = await canvasToBlob(proxyCanvas, "image/png");
+          thumbUrl = URL.createObjectURL(thumbBlob);
+        } else {
+          thumbUrl = URL.createObjectURL(file);
+        }
 
         const id = `col-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        const thumbUrl = URL.createObjectURL(file);
         collageProxiesRef.current.set(id, proxyCanvas);
+        proxyCanvas = null;
         added.push({
           id,
           name: file.name || "image.png",
@@ -5928,13 +5978,15 @@ export default function App() {
           thumbUrl
         });
       } catch (err) {
-        if (decoded) releaseCanvas(decoded);
+        if (decodedCanvas) releaseCanvas(decodedCanvas);
+        if (proxyCanvas) releaseCanvas(proxyCanvas);
         setStatus("error");
         setMessage(err instanceof Error ? err.message : `Could not decode "${file.name}" for collage.`);
       }
     }
 
     if (added.length > 0) {
+      finalizeCollageClearUndo(true);
       const next = [...collageItemsRef.current, ...added];
       collageItemsRef.current = next;
       setCollageItems(next);
@@ -5990,15 +6042,44 @@ export default function App() {
   }
 
   function clearCollageItems() {
-    for (const proxy of collageProxiesRef.current.values()) {
-      releaseCanvas(proxy);
-    }
+    const currentItems = collageItemsRef.current;
+    if (currentItems.length === 0) return;
+
+    finalizeCollageClearUndo(true);
+
+    const snapshot: CollageClearUndoSnapshot<CollageWorkspaceItem> = {
+      id: ++collageClearUndoIdRef.current,
+      items: [...currentItems],
+      proxies: new Map(collageProxiesRef.current)
+    };
     collageProxiesRef.current.clear();
-    for (const item of collageItemsRef.current) {
-      URL.revokeObjectURL(item.thumbUrl);
-    }
     collageItemsRef.current = [];
     setCollageItems([]);
+
+    collageClearUndoRef.current = snapshot;
+    setCollageClearUndo({ id: snapshot.id, count: snapshot.items.length });
+    collageClearUndoTimerRef.current = window.setTimeout(() => {
+      finalizeCollageClearUndo(true);
+    }, COLLAGE_CLEAR_UNDO_MS);
+  }
+
+  function undoClearCollageItems() {
+    const pending = collageClearUndoRef.current;
+    if (!pending) return;
+    finalizeCollageClearUndo(false);
+    for (const [id, proxy] of pending.proxies.entries()) {
+      collageProxiesRef.current.set(id, proxy);
+    }
+    collageItemsRef.current = pending.items;
+    setCollageItems(pending.items);
+    setStatus("ready");
+    setMessage(
+      `Restored ${pending.items.length} ${pending.items.length === 1 ? "photo" : "photos"} to Collage.`
+    );
+  }
+
+  function dismissCollageClearUndo() {
+    finalizeCollageClearUndo(true);
   }
 
   function handleSwapCollageItems(fromIndex: number, toIndex: number) {
@@ -6030,12 +6111,16 @@ export default function App() {
         async meta => {
           const entry = items.find(i => i.id === meta.id);
           if (!entry) return null;
-          const decoded = await decodeBlobToCanvas(entry.file);
+          const importKind = classifyImageFile(entry.file) ?? "native";
+          const decoded = await decodeImageFile(entry.file, {
+            ...getBatchDefaultImportOptions(importKind),
+            maxPixels: MAX_SOURCE_PIXELS
+          });
           return {
-            source: decoded,
+            source: decoded.canvas,
             width: decoded.width,
             height: decoded.height,
-            tempCanvas: decoded
+            tempCanvas: decoded.canvas
           };
         },
         MAX_SOURCE_PIXELS
@@ -16080,7 +16165,7 @@ export default function App() {
               <HiddenFileInput
                 ref={collageFileRef}
                 multiple
-                accept="image/png,image/jpeg,image/webp,image/bmp"
+                accept={SUPPORTED_RASTER_IMAGE_ACCEPT}
                 onChange={e => {
                   if (e.target.files && e.target.files.length > 0) {
                     void addCollageFiles(e.target.files);
@@ -16094,7 +16179,7 @@ export default function App() {
                     ? `${collageItems.length} / ${COLLAGE_MAX_IMAGES} ${collageItems.length === 1 ? "image" : "images"} in collage`
                     : "Add 2 to 16 images"}
                 </strong>
-                <span>PNG · JPG · WEBP · 100% Local</span>
+                <span>PNG · JPG · WEBP · BMP · RAW · TIFF · SVG · 100% Local</span>
               </div>
             </div>
           ) : (
@@ -22509,7 +22594,8 @@ export default function App() {
       {((!showStatusLine && statusToast) ||
         (deletedProjectUndo && !showProjectsDrawer) ||
         Boolean(discardedBranchTip) ||
-        (batchRemoveUndo && workspace === "batch")) && (
+        (batchRemoveUndo && workspace === "batch") ||
+        (collageClearUndo && workspace === "collage")) && (
         <div className="toast-stack">
           {discardedBranchTip && (
             <div
@@ -22582,6 +22668,41 @@ export default function App() {
                     className="status-toast-close"
                     aria-label="Dismiss notification"
                     onClick={dismissBatchRemoveUndo}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+          {collageClearUndo && workspace === "collage" && (
+            <div
+              className="undo-toast batch-undo-toast"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
+              <div className="undo-toast-body">
+                <div className="undo-toast-msg">
+                  <span className="batch-undo-icon" aria-hidden="true">i</span>
+                  <span className="undo-toast-name">
+                    Cleared {collageClearUndo.count}{" "}
+                    {collageClearUndo.count === 1 ? "photo" : "photos"} from Collage
+                  </span>
+                </div>
+                <div className="undo-toast-actions">
+                  <button
+                    type="button"
+                    className="undo-toast-btn"
+                    onClick={undoClearCollageItems}
+                  >
+                    Undo
+                  </button>
+                  <button
+                    type="button"
+                    className="status-toast-close"
+                    aria-label="Dismiss notification"
+                    onClick={dismissCollageClearUndo}
                   >
                     ×
                   </button>
