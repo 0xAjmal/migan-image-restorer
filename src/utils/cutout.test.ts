@@ -2091,5 +2091,240 @@ describe("Cutout canvas presets and output canvas sizing", () => {
     ]);
     ctx.dispose();
   });
+
+  it("places grounded soft and hard floor shadow alpha near the matte base rather than the top silhouette", () => {
+    const w = 80;
+    const h = 80;
+    const matte = new Uint8ClampedArray(w * h);
+    // Tall subject occupying x in [24..55], y in [10..44] (base row maxY = 44)
+    for (let y = 10; y <= 44; y++) {
+      for (let x = 24; x <= 55; x++) {
+        matte[y * w + x] = 255;
+      }
+    }
+
+    // Omitted style defaults to "drop" bit-for-bit
+    const legacy = createDropShadowAlpha(matte, w, h, {
+      enabled: true,
+      opacity: 45,
+      blur: 4,
+      offsetX: 3,
+      offsetY: 5
+    });
+    const explicitDrop = createDropShadowAlpha(matte, w, h, {
+      enabled: true,
+      style: "drop",
+      opacity: 45,
+      blur: 4,
+      offsetX: 3,
+      offsetY: 5
+    });
+    expect(Array.from(legacy)).toEqual(Array.from(explicitDrop));
+
+    // Soft grounded floor shadow concentrates around maxY (44) and is absent near minY (10)
+    const soft = createDropShadowAlpha(matte, w, h, {
+      enabled: true,
+      style: "soft",
+      opacity: 60,
+      blur: 4,
+      offsetX: 0,
+      offsetY: 0,
+      spread: 4
+    });
+    expect(soft[12 * w + 40]).toBe(0);
+    expect(soft[20 * w + 40]).toBe(0);
+    expect(soft[44 * w + 40]).toBeGreaterThan(60);
+    expect(soft[46 * w + 40]).toBeGreaterThan(10);
+
+    // Hard grounded floor shadow stays tighter than soft below the base
+    const hard = createDropShadowAlpha(matte, w, h, {
+      enabled: true,
+      style: "hard",
+      opacity: 60,
+      blur: 3,
+      offsetX: 0,
+      offsetY: 0,
+      spread: 0
+    });
+    expect(hard[12 * w + 40]).toBe(0);
+    expect(hard[44 * w + 40]).toBeGreaterThan(70);
+    // Further below the base, soft penumbra extends further than hard
+    expect(soft[51 * w + 40]).toBeGreaterThanOrEqual(hard[51 * w + 40]);
+  });
+
+  it("offsets floating floor shadow downward by elevation with a detached gap beneath the subject base", () => {
+    const w = 80;
+    const h = 96;
+    const matte = new Uint8ClampedArray(w * h);
+    // Subject occupying x in [24..55], y in [10..40] (base row maxY = 40)
+    for (let y = 10; y <= 40; y++) {
+      for (let x = 24; x <= 55; x++) {
+        matte[y * w + x] = 255;
+      }
+    }
+
+    const elevation = 22;
+    const floating = createDropShadowAlpha(matte, w, h, {
+      enabled: true,
+      style: "floating",
+      opacity: 70,
+      blur: 4,
+      offsetX: 0,
+      offsetY: 0,
+      elevation,
+      spread: -2
+    });
+
+    // Peak row along center column (x = 40) should sit near maxY + elevation = 62
+    let peakY = 0;
+    let peakVal = 0;
+    for (let y = 0; y < h; y++) {
+      const v = floating[y * w + 40];
+      if (v > peakVal) {
+        peakVal = v;
+        peakY = y;
+      }
+    }
+    expect(peakVal).toBeGreaterThan(40);
+    expect(Math.abs(peakY - (40 + elevation))).toBeLessThanOrEqual(2);
+    // Detached gap immediately under base (y = 40) is much weaker than the elevated floor shadow peak
+    expect(floating[40 * w + 40]).toBeLessThan(peakVal * 0.25);
+  });
+
+  it("applies custom shadow color tint and reuses scratch buffers bit-for-bit for grounded presets", () => {
+    const w = 48;
+    const h = 48;
+    const total = w * h;
+    const src = new Uint8ClampedArray(total * 4);
+    const matte = new Uint8ClampedArray(total);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const p = y * w + x;
+        src[p * 4] = 220;
+        src[p * 4 + 1] = 220;
+        src[p * 4 + 2] = 220;
+        src[p * 4 + 3] = 255;
+        if (x >= 14 && x <= 33 && y >= 8 && y <= 26) {
+          matte[p] = 255;
+        }
+      }
+    }
+
+    const scratch = {
+      shadowAlpha: new Uint8ClampedArray(total),
+      blurTmp: new Uint8ClampedArray(total),
+      blurDst: new Uint8ClampedArray(total)
+    };
+    const out = new Uint8ClampedArray(total * 4);
+
+    for (const style of ["soft", "hard", "floating"] as const) {
+      const shadow = {
+        enabled: true,
+        style,
+        opacity: 65,
+        blur: 4,
+        offsetX: 0,
+        offsetY: 0,
+        elevation: style === "floating" ? 10 : 0,
+        spread: style === "floating" ? -2 : 3,
+        color: "#3B2820"
+      };
+
+      // Poison scratch buffers to confirm stale bytes are cleared before reuse
+      scratch.shadowAlpha.fill(255);
+      scratch.blurTmp.fill(200);
+      scratch.blurDst.fill(180);
+
+      const expectedAlpha = createDropShadowAlpha(matte, w, h, shadow);
+      const actualAlpha = createDropShadowAlphaInto(matte, scratch.shadowAlpha, w, h, shadow, scratch);
+      expect(actualAlpha, style).toBe(scratch.shadowAlpha);
+      expect(Array.from(actualAlpha), style).toEqual(Array.from(expectedAlpha));
+
+      const opts = {
+        backdrop: { mode: "solid" as const, solidColor: "#ffffff" },
+        shadow
+      };
+      const expectedComp = compositeCutoutRgba(src, matte, w, h, opts);
+      const actualComp = compositeCutoutRgbaInto(src, matte, out, w, h, opts, scratch);
+      expect(actualComp, style).toBe(out);
+      expect(Array.from(actualComp), style).toEqual(Array.from(expectedComp));
+
+      // Verify warm shadow tint (#3B2820 => R > G > B) appears in the floor shadow beneath subject base (y > 26)
+      const sampleY = style === "floating" ? 36 : 28;
+      const idx = (sampleY * w + 24) * 4;
+      expect(actualComp[idx], `${style} R darkened`).toBeLessThan(255);
+      expect(actualComp[idx], `${style} warm R > B`).toBeGreaterThan(actualComp[idx + 2]);
+      expect(actualComp[idx + 3], `${style} opaque white backdrop`).toBe(255);
+    }
+  });
+
+  it("scales floating shadow elevation and spread proportionally in proxy preview rendering", () => {
+    const metrics: MockCanvasMetrics = {
+      canvasesCreated: 0,
+      getImageDataCalls: 0,
+      createImageDataCalls: 0,
+      putImageDataCalls: 0,
+      drawImageCalls: 0,
+      createdCanvases: []
+    };
+    const ctx = createCutoutPreviewContext({ createCanvas: createMockCanvasFactory(metrics) });
+
+    // 40x40 full-res source synced to 20x20 proxy (scale = 0.5)
+    const srcW = 40;
+    const srcH = 40;
+    const srcPixels = new Uint8ClampedArray(srcW * srcH * 4);
+    const rawAlpha = new Uint8ClampedArray(srcW * srcH);
+    for (let y = 0; y < srcH; y++) {
+      for (let x = 0; x < srcW; x++) {
+        const p = y * srcW + x;
+        srcPixels[p * 4] = 240;
+        srcPixels[p * 4 + 1] = 240;
+        srcPixels[p * 4 + 2] = 240;
+        srcPixels[p * 4 + 3] = 255;
+        // Subject occupies x in [12..27], y in [4..19] (proxy base row maxY ≈ 9)
+        if (x >= 12 && x <= 27 && y >= 4 && y <= 19) {
+          rawAlpha[p] = 255;
+        }
+      }
+    }
+
+    const srcCanvas = createPixelCanvas(srcW, srcH, srcPixels);
+    ctx.syncSource(srcCanvas, rawAlpha, 20, 20);
+    expect(ctx.scale).toBeCloseTo(0.5, 6);
+    expect(ctx.width).toBe(20);
+    expect(ctx.height).toBe(20);
+
+    // Full-res elevation = 12px => proxy elevation = 6px => floor shadow peaks near y = 9 + 6 = 15 (not clamped off-canvas at y = 21)
+    ctx.render(0, 50, null, {
+      backdrop: { mode: "solid", solidColor: "#ffffff" },
+      shadow: {
+        enabled: true,
+        style: "floating",
+        opacity: 80,
+        blur: 4,
+        offsetX: 0,
+        offsetY: 0,
+        elevation: 12,
+        spread: 4,
+        color: "#000000"
+      }
+    });
+
+    const buf = ctx.outputBuffer!;
+    // Find darkest row below subject base (y in [10..19]) along center x = 10
+    let darkestY = 10;
+    let darkestLuma = 255;
+    for (let y = 10; y < 20; y++) {
+      const luma = buf[(y * 20 + 10) * 4];
+      if (luma < darkestLuma) {
+        darkestLuma = luma;
+        darkestY = y;
+      }
+    }
+    expect(darkestLuma).toBeLessThan(230);
+    expect(darkestY).toBeGreaterThanOrEqual(13);
+    expect(darkestY).toBeLessThanOrEqual(17);
+    ctx.dispose();
+  });
 });
 

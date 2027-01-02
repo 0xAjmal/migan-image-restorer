@@ -4,6 +4,7 @@ import {
   ExportOptionsFields,
   useAvifEncoderBackend
 } from "./ExportOptionsFields";
+import { HiddenFileInput } from "./HiddenFileInput";
 import { SrOnly } from "./SrOnly";
 import { type BatchPreset } from "../utils/batchPresets";
 import {
@@ -1398,11 +1399,9 @@ export function BatchWorkspace({
           </div>
 
           <div className="batch-preset-transfer-row">
-            <input
+            <HiddenFileInput
               ref={recipeBundleInputRef}
-              type="file"
               accept=".json,application/json"
-              className="sr-only"
               aria-label="Import batch recipe JSON bundle"
               onChange={e => {
                 const file = e.target.files?.[0];
@@ -2010,11 +2009,9 @@ export function BatchWorkspace({
               const missingBatchLut = Boolean(activeBatchLut?.id && !matchedBatchLut);
               return (
                 <div className="batch-lut-box">
-                  <input
+                  <HiddenFileInput
                     ref={batchLutInputRef}
-                    type="file"
                     accept=".cube"
-                    className="sr-only"
                     aria-label="Import .cube 3D LUT for batch color"
                     onChange={e => {
                       const file = e.target.files?.[0];
@@ -2028,11 +2025,9 @@ export function BatchWorkspace({
                       });
                     }}
                   />
-                  <input
+                  <HiddenFileInput
                     ref={batchLutReattachInputRef}
-                    type="file"
                     accept=".cube"
-                    className="sr-only"
                     aria-label="Re-attach missing .cube LUT for batch color"
                     onChange={e => {
                       const file = e.target.files?.[0];
@@ -2419,12 +2414,10 @@ export function BatchWorkspace({
                   />
                 ) : (
                   <div className="batch-logo-picker">
-                    <input
+                    <HiddenFileInput
                       ref={logoInputRef}
-                      type="file"
                       accept="image/png,image/webp"
                       aria-label="Upload watermark logo"
-                      className="sr-only"
                       disabled={running}
                       onChange={e => {
                         const file = e.target.files?.[0] ?? null;

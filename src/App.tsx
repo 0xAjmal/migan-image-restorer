@@ -6,6 +6,7 @@ import { DraftSwitchModal } from "./components/DraftSwitchModal";
 import { CurvesEditor } from "./components/CurvesEditor";
 import { EmptyCanvasDropzone } from "./components/EmptyCanvasDropzone";
 import { ExportModal } from "./components/ExportModal";
+import { HiddenFileInput } from "./components/HiddenFileInput";
 import { HistogramView } from "./components/HistogramView";
 import { HslPanel } from "./components/HslPanel";
 import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
@@ -16,9 +17,19 @@ import {
   type ModelDownloadProgress
 } from "./components/ModelCachePopover";
 import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
+import { AccessibleSelectableRow } from "./components/AccessibleSelectableRow";
 import { SrOnly } from "./components/SrOnly";
 import { resolveReturnFocusTarget } from "./utils/focusTrap";
 import { usePopoverDismiss } from "./utils/usePopoverDismiss";
+import { useTabList } from "./utils/useTabList";
+
+const CUTOUT_MODE_TABS = ["transform", "brush"] as const;
+const CUTOUT_CANVAS_CATEGORY_TABS = [
+  { id: "marketplace", label: "Marketplace" },
+  { id: "social", label: "Social" },
+  { id: "standard", label: "Standard" },
+  { id: "custom", label: "Custom" }
+] as const;
 
 const ImportOptionsModal = lazy(() => import("./components/ImportOptionsModal"));
 import {
@@ -47,6 +58,7 @@ import {
   MAX_EDIT_STATES,
   MAX_MASK_COMMANDS,
   MAX_PROJECT_SNAPSHOTS,
+  MAX_RESIZE_DECODE_PIXELS,
   MAX_SOURCE_PIXELS,
   SESSION_SCHEMA_VERSION,
   type EditOperation,
@@ -156,16 +168,23 @@ import {
 } from "./utils/collageLayout";
 import {
   OVERLAY_BLEND_MODES,
+  centerOverlayItem,
   compositeOverlaysSequentially,
   computeOverlayProxyDimensions,
   createInitialOverlayPlacement,
+  getOverlayBounds,
+  getOverlayScalePercent,
+  getOverlayScaleRange,
   hitTestOverlay,
   moveOverlayItem,
   renderOverlaySelectionHandles,
   renderOverlaysToContext,
   reorderOverlayItem,
+  resetOverlaySize,
   resizeOverlayItem,
   rotateOverlayItem,
+  scaleOverlayItem,
+  setOverlayPosition,
   type OverlayBlendMode,
   type OverlayHandle,
   type OverlayItem
@@ -273,6 +292,8 @@ import {
   CUTOUT_CANVAS_PRESETS,
   DEFAULT_CUTOUT_OUTLINE,
   DEFAULT_CUTOUT_TRANSFORM,
+  CUTOUT_SHADOW_COLOR_SWATCHES,
+  CUTOUT_SHADOW_PRESETS,
   DEFAULT_CUTOUT_TRIM,
   decontaminateForegroundRgba,
   isIdentityCutoutTransform,
@@ -292,6 +313,7 @@ import {
   type CutoutCanvasPresetCategory,
   type CutoutCanvasPresetDefinition,
   type CutoutCompositeOptions,
+  type CutoutDropShadowStyle,
   type CutoutGradientType,
   type CutoutOutlineOptions,
   type CutoutPreviewContext,
@@ -300,6 +322,16 @@ import {
   type MaskHandoffSelection
 } from "./utils/cutout";
 import { formatBytes } from "./utils/exportImage";
+import {
+  EDIT_MASK_PROXY_MAX_EDGE,
+  renderFeatheredMaskProxy,
+  renderLinearGradientMaskProxy,
+  renderRadialGradientMaskProxy,
+  scalePointToProxy,
+  scaleRadiusToProxy,
+  scaleRectToProxy,
+  tintMaskRgbaToOverlay
+} from "./utils/editMaskProxy";
 import {
   computeAlignedFaceBounds,
   doesAlignedFaceOverlapMask,
@@ -457,6 +489,7 @@ import {
   resolveBeforeAfterShortcut,
   resolveBrushShortcut,
   resolveHelpShortcut,
+  resolveOverlayKeyboardAction,
   resolveToolShortcut,
   resolveUndoRedoAction,
   resolveZoomShortcut,
@@ -475,7 +508,12 @@ import {
   MODEL_CATALOG,
   type ModelKey
 } from "./utils/modelCache";
-import type { SegmentPromptPoint } from "./utils/segmentMask";
+import {
+  SAM_MASK_SIZE,
+  shouldTriggerSegmentHoverDecode,
+  type SegmentPreviewOverlay,
+  type SegmentPromptPoint
+} from "./utils/segmentMask";
 import {
   drawLinearGradientOverlay,
   drawRadialGradientOverlay,
@@ -901,7 +939,16 @@ export default function App() {
   const editMaskBaseCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const editMaskCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const editMaskCheckpointRef = useRef<HTMLCanvasElement | null>(null);
+  const editMaskCheckpointBoundsRef = useRef<Rect | null | undefined>(null);
+  const editMaskBaseBoundsRef = useRef<Rect | null>(null);
   const editMaskBoundsRef = useRef<Rect | null>(null);
+  const editMaskProxyBaseCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const editMaskProxyCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const editMaskOverlayTintCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const editMaskOverlayTintImgRef = useRef<ImageData | null>(null);
+  const editMaskProxyBaseSyncedRef = useRef<boolean>(false);
+  const editMaskFullResDirtyRef = useRef<boolean>(false);
+  const flushEditMaskFullResRef = useRef<() => void>(() => {});
   const editMaskCommandsRef = useRef<MaskCommand[]>([]);
   const editMaskCommandIdxRef = useRef<number>(0);
   const editMaskStrokePtsRef = useRef<Point[]>([]);
@@ -1020,12 +1067,24 @@ export default function App() {
     docId: number;
   } | null>(null);
   const segmentPointsRef = useRef<SegmentPromptPoint[]>([]);
-  const segmentPreviewPatchRef = useRef<MaskPatch | null>(null);
+  const segmentPreviewPatchRef = useRef<SegmentPreviewOverlay | null>(null);
+  const segmentHoverPreviewRef = useRef<SegmentPreviewOverlay | null>(null);
+  const segmentHoverLastPtRef = useRef<Point | null>(null);
   const segmentEmbeddingVersionRef = useRef<number | null>(null);
   const segmentAutoEncodeVersionRef = useRef<number | null>(null);
   const segmentHoverInFlightRef = useRef(false);
   const segmentHoverPendingRef = useRef<Point | null>(null);
-  const segmentHoverResultRef = useRef<{ x: number; y: number; patch: MaskPatch | null } | null>(null);
+  const segmentHoverResultRef = useRef<{ x: number; y: number; preview: SegmentPreviewOverlay | null } | null>(null);
+  const segmentMaterializePromiseRef = useRef<{
+    decodeId: number;
+    imageVersion: number;
+    promise: Promise<MaskPatch | null>;
+  } | null>(null);
+  const segmentApplyingRef = useRef(false);
+  const segmentPreviewCanvasCacheRef = useRef<{
+    patch: MaskPatch;
+    canvas: HTMLCanvasElement;
+  } | null>(null);
   const dustPreMaskRef = useRef<HTMLCanvasElement | null>(null);
   const dustPreBoundsRef = useRef<Rect | null>(null);
   const dustPreviewPatchRef = useRef<MaskPatch | null>(null);
@@ -1201,7 +1260,7 @@ export default function App() {
   const [morphRadius, setMorphRadius] = useState(2);
   const [segmentPromptMode, setSegmentPromptMode] = useState<"include" | "exclude">("include");
   const [segmentPoints, setSegmentPoints] = useState<SegmentPromptPoint[]>([]);
-  const [segmentPreviewPatch, setSegmentPreviewPatch] = useState<MaskPatch | null>(null);
+  const [segmentPreviewPatch, setSegmentPreviewPatch] = useState<SegmentPreviewOverlay | null>(null);
   const [segmentEmbeddingCached, setSegmentEmbeddingCached] = useState(false);
   const [dustPolarity, setDustPolarity] = useState<DefectPolarity>("both");
   const [dustSensitivity, setDustSensitivity] = useState(62);
@@ -1380,6 +1439,7 @@ export default function App() {
   const overlayItemsRef = useRef<OverlayItem[]>([]);
   const [overlaySelectedId, setOverlaySelectedId] = useState<string | null>(null);
   const overlaySelectedIdRef = useRef<string | null>(null);
+  const [overlayAnnouncement, setOverlayAnnouncement] = useState("");
   const overlayHistoryRef = useRef<OverlayItem[][]>([[]]);
   const overlayHistoryIdxRef = useRef(0);
   const [overlayCanUndo, setOverlayCanUndo] = useState(false);
@@ -1574,10 +1634,25 @@ export default function App() {
   const [cutoutBgName, setCutoutBgName] = useState("");
   const [cutoutBgVersion, setCutoutBgVersion] = useState(0);
   const [cutoutShadowEnabled, setCutoutShadowEnabled] = useState(false);
-  const [cutoutShadowBlur, setCutoutShadowBlur] = useState(16);
-  const [cutoutShadowOpacity, setCutoutShadowOpacity] = useState(35);
-  const [cutoutShadowOffsetX, setCutoutShadowOffsetX] = useState(0);
-  const [cutoutShadowOffsetY, setCutoutShadowOffsetY] = useState(12);
+  const [cutoutShadowStyle, setCutoutShadowStyle] = useState<CutoutDropShadowStyle>("soft");
+  const [cutoutShadowBlur, setCutoutShadowBlur] = useState(CUTOUT_SHADOW_PRESETS.soft.blur);
+  const [cutoutShadowOpacity, setCutoutShadowOpacity] = useState(CUTOUT_SHADOW_PRESETS.soft.opacity);
+  const [cutoutShadowOffsetX, setCutoutShadowOffsetX] = useState(CUTOUT_SHADOW_PRESETS.soft.offsetX);
+  const [cutoutShadowOffsetY, setCutoutShadowOffsetY] = useState(CUTOUT_SHADOW_PRESETS.soft.offsetY);
+  const [cutoutShadowElevation, setCutoutShadowElevation] = useState(CUTOUT_SHADOW_PRESETS.soft.elevation);
+  const [cutoutShadowSpread, setCutoutShadowSpread] = useState(CUTOUT_SHADOW_PRESETS.soft.spread);
+  const [cutoutShadowColor, setCutoutShadowColor] = useState("#000000");
+
+  const applyCutoutShadowPreset = useCallback((style: CutoutDropShadowStyle) => {
+    const preset = CUTOUT_SHADOW_PRESETS[style];
+    setCutoutShadowStyle(style);
+    setCutoutShadowOpacity(preset.opacity);
+    setCutoutShadowBlur(preset.blur);
+    setCutoutShadowOffsetX(preset.offsetX);
+    setCutoutShadowOffsetY(preset.offsetY);
+    setCutoutShadowElevation(preset.elevation);
+    setCutoutShadowSpread(preset.spread);
+  }, []);
   const [cutoutMaskTarget, setCutoutMaskTarget] = useState<CutoutMaskTarget>("edit");
   const [cutoutFeather, setCutoutFeather] = useState(2);
   const [cutoutThreshold, setCutoutThreshold] = useState(50);
@@ -1618,7 +1693,17 @@ export default function App() {
 
   const cutoutOptionsRef = useRef<CutoutCompositeOptions>({
     backdrop: { mode: "transparent" },
-    shadow: { enabled: false, opacity: 35, blur: 16, offsetX: 0, offsetY: 12, color: "#000000" },
+    shadow: {
+      enabled: false,
+      style: "soft",
+      opacity: CUTOUT_SHADOW_PRESETS.soft.opacity,
+      blur: CUTOUT_SHADOW_PRESETS.soft.blur,
+      offsetX: CUTOUT_SHADOW_PRESETS.soft.offsetX,
+      offsetY: CUTOUT_SHADOW_PRESETS.soft.offsetY,
+      elevation: CUTOUT_SHADOW_PRESETS.soft.elevation,
+      spread: CUTOUT_SHADOW_PRESETS.soft.spread,
+      color: "#000000"
+    },
     transform: { ...DEFAULT_CUTOUT_TRANSFORM },
     outline: { ...DEFAULT_CUTOUT_OUTLINE },
     trim: { ...DEFAULT_CUTOUT_TRIM }
@@ -1635,11 +1720,14 @@ export default function App() {
     },
     shadow: {
       enabled: cutoutShadowEnabled,
+      style: cutoutShadowStyle,
       opacity: cutoutShadowOpacity,
       blur: cutoutShadowBlur,
       offsetX: cutoutShadowOffsetX,
       offsetY: cutoutShadowOffsetY,
-      color: "#000000"
+      elevation: cutoutShadowElevation,
+      spread: cutoutShadowSpread,
+      color: cutoutShadowColor
     },
     transform: cutoutTransform,
     outline: cutoutOutline,
@@ -1899,6 +1987,12 @@ export default function App() {
     segmentEmbeddingVersionRef.current = null;
     segmentPointsRef.current = [];
     segmentPreviewPatchRef.current = null;
+    segmentHoverPreviewRef.current = null;
+    segmentHoverPendingRef.current = null;
+    segmentHoverResultRef.current = null;
+    segmentHoverLastPtRef.current = null;
+    segmentMaterializePromiseRef.current = null;
+    segmentPreviewCanvasCacheRef.current = null;
     setSegmentEmbeddingCached(false);
     setSegmentPoints([]);
     setSegmentPreviewPatch(null);
@@ -2250,6 +2344,12 @@ export default function App() {
   const clearSegmentDraft = useCallback(() => {
     segmentPointsRef.current = [];
     segmentPreviewPatchRef.current = null;
+    segmentHoverPreviewRef.current = null;
+    segmentHoverPendingRef.current = null;
+    segmentHoverResultRef.current = null;
+    segmentHoverLastPtRef.current = null;
+    segmentMaterializePromiseRef.current = null;
+    segmentPreviewCanvasCacheRef.current = null;
     setSegmentPoints([]);
     setSegmentPreviewPatch(null);
     paintOverlay(null);
@@ -2397,7 +2497,15 @@ export default function App() {
       editMaskBaseCanvasRef.current = null;
       editMaskCanvasRef.current = null;
       editMaskCheckpointRef.current = null;
+      editMaskCheckpointBoundsRef.current = null;
+      editMaskBaseBoundsRef.current = null;
       editMaskBoundsRef.current = null;
+      editMaskProxyBaseCanvasRef.current = null;
+      editMaskProxyCanvasRef.current = null;
+      editMaskOverlayTintCanvasRef.current = null;
+      editMaskOverlayTintImgRef.current = null;
+      editMaskProxyBaseSyncedRef.current = false;
+      editMaskFullResDirtyRef.current = false;
       editMaskCommandsRef.current = [];
       editMaskCommandIdxRef.current = 0;
       editLinearGradientRef.current = null;
@@ -3028,7 +3136,9 @@ export default function App() {
         previewCtxRef.current.syncSource(currentState.canvas, width, height);
         const preview = previewCtxRef.current.render(
           adj,
-          hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null
+          hasEditMask && editMaskBoundsRef.current
+            ? (editMaskProxyCanvasRef.current ?? editMaskCanvasRef.current)
+            : null
         );
         if (!preview) return;
         const outBuf = previewCtxRef.current.outputBuffer;
@@ -3596,10 +3706,14 @@ export default function App() {
     cutoutBlurRadius,
     cutoutBgVersion,
     cutoutShadowEnabled,
+    cutoutShadowStyle,
     cutoutShadowBlur,
     cutoutShadowOpacity,
     cutoutShadowOffsetX,
     cutoutShadowOffsetY,
+    cutoutShadowElevation,
+    cutoutShadowSpread,
+    cutoutShadowColor,
     cutoutTransform,
     cutoutOutline,
     cutoutTrim,
@@ -3859,7 +3973,7 @@ export default function App() {
           tool === "object" &&
           !busy &&
           !showResult &&
-          (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)
+          (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current || segmentHoverPreviewRef.current)
         ) {
           e.preventDefault();
           clearSegmentDraft();
@@ -3945,27 +4059,29 @@ export default function App() {
           return;
         }
       }
-      if (
-        (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown") &&
-        !e.ctrlKey &&
-        !e.metaKey &&
-        !e.altKey &&
+      const inActiveOverlay =
+        workspace === "edit" &&
+        activeEditSection === "overlay" &&
+        Boolean(fileName) &&
         !(busy || batchRunning || overlayApplying) &&
         !showExport &&
         !showProjectsDrawer &&
         !(showResult || showResultRef.current) &&
-        workspace === "edit" &&
-        activeEditSection === "overlay" &&
-        Boolean(fileName) &&
-        Boolean(overlaySelectedIdRef.current)
-      ) {
-        const step = e.shiftKey ? 10 : 1;
-        e.preventDefault();
-        if (e.key === "ArrowLeft") overlayActionsRef.current.nudgeOverlay(-step, 0);
-        else if (e.key === "ArrowRight") overlayActionsRef.current.nudgeOverlay(step, 0);
-        else if (e.key === "ArrowUp") overlayActionsRef.current.nudgeOverlay(0, -step);
-        else if (e.key === "ArrowDown") overlayActionsRef.current.nudgeOverlay(0, step);
-        return;
+        !textActive &&
+        Boolean(overlaySelectedIdRef.current);
+      if (inActiveOverlay) {
+        const overlayAction = resolveOverlayKeyboardAction(e, activeEl);
+        if (overlayAction) {
+          e.preventDefault();
+          if (overlayAction.type === "nudge") {
+            overlayKeyActionsRef.current.nudge(overlayAction.dx, overlayAction.dy);
+          } else if (overlayAction.type === "scale") {
+            overlayKeyActionsRef.current.scaleByDelta(overlayAction.deltaPercent);
+          } else if (overlayAction.type === "delete") {
+            overlayKeyActionsRef.current.removeSelected();
+          }
+          return;
+        }
       }
       if (
         (e.key === "Delete" || e.key === "Backspace") &&
@@ -4141,7 +4257,7 @@ export default function App() {
           const nextTool = resolveToolShortcut(e, singleKeyShortcutMode);
           if (nextTool) {
             e.preventDefault();
-            if (nextTool !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
+            if (nextTool !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current || segmentHoverPreviewRef.current)) {
               clearSegmentDraft();
             }
             if (nextTool !== "dustScratch" && (dustPreMaskRef.current || dustPreviewPatchRef.current)) {
@@ -4645,6 +4761,7 @@ export default function App() {
     try {
       const decoded = await decodeImageFile(pending.file, {
         ...pending.importOptions,
+        maxPixels: MAX_RESIZE_DECODE_PIXELS,
         maxDim: Math.max(pending.targetWidth, pending.targetHeight)
       });
 
@@ -4688,10 +4805,14 @@ export default function App() {
       });
       setPendingOversizedImage(null);
       openImage(resizedFile, true);
-    } catch {
+    } catch (err) {
       if (docIdRef.current === startDocId) {
         setStatus("error");
-        setMessage("Could not resize this image in the browser. Try resizing it externally before opening.");
+        setMessage(
+          err instanceof OversizedImageError
+            ? `${err.message} Try resizing it externally before opening.`
+            : "Could not resize this image in the browser. Try resizing it externally before opening."
+        );
       }
     } finally {
       setResizingOversized(false);
@@ -4973,6 +5094,7 @@ export default function App() {
       useResultAsInput();
     }
     if (!isDefaultAdj(adj)) {
+      flushEditMaskFullResRef.current();
       const state = docStatesRef.current[docStateIdxRef.current];
       if (state?.canvas) {
         cancelPreviewFrame();
@@ -5454,6 +5576,46 @@ export default function App() {
     }
   }
 
+  function getOverlayCanvasDimensions(): { width: number; height: number } {
+    const base = getCommittedCanvas();
+    const width = Math.max(1, base?.width || maskCanvas.current?.width || 1);
+    const height = Math.max(1, base?.height || maskCanvas.current?.height || 1);
+    return { width, height };
+  }
+
+  function selectOverlayItem(item: OverlayItem) {
+    overlaySelectedIdRef.current = item.id;
+    setOverlaySelectedId(item.id);
+    setOverlayAnnouncement(`Selected overlay ${item.name}.`);
+  }
+
+  function transformSelectedOverlay(
+    updater: (item: OverlayItem, canvasW: number, canvasH: number) => OverlayItem,
+    announcement?: (updated: OverlayItem) => string,
+    commit = true
+  ) {
+    const selId = overlaySelectedIdRef.current;
+    if (!selId) return;
+    const { width: canvasW, height: canvasH } = getOverlayCanvasDimensions();
+    let updatedItem: OverlayItem | null = null;
+    const next = overlayItemsRef.current.map(item => {
+      if (item.id !== selId) return item;
+      updatedItem = updater(item, canvasW, canvasH);
+      return updatedItem;
+    });
+    if (!updatedItem) return;
+    if (commit) {
+      commitOverlayStage(next, selId);
+    } else {
+      overlayItemsRef.current = next;
+      setOverlayItems(next);
+      overlaySliderDirtyRef.current = true;
+    }
+    if (announcement) {
+      setOverlayAnnouncement(announcement(updatedItem));
+    }
+  }
+
   function updateSelectedOverlay(patch: Partial<OverlayItem>, commit = true) {
     const selId = overlaySelectedIdRef.current;
     if (!selId) return;
@@ -5470,6 +5632,7 @@ export default function App() {
   }
 
   function removeOverlayItem(id: string) {
+    const target = overlayItemsRef.current.find(i => i.id === id);
     const next = overlayItemsRef.current.filter(i => i.id !== id);
     if (next.length === overlayItemsRef.current.length) return;
     const nextSel =
@@ -5479,15 +5642,52 @@ export default function App() {
           : null
         : overlaySelectedIdRef.current;
     commitOverlayStage(next, nextSel);
+    if (target) {
+      setOverlayAnnouncement(`Removed overlay ${target.name}.`);
+    }
   }
 
   function moveOverlayZOrder(id: string, direction: "up" | "down") {
     const prev = overlayItemsRef.current;
+    const target = prev.find(i => i.id === id);
     const next = reorderOverlayItem(prev, id, direction);
     const changed = next.some((item, idx) => item.id !== prev[idx]?.id);
     if (!changed) return;
     commitOverlayStage(next, overlaySelectedIdRef.current);
+    if (target) {
+      setOverlayAnnouncement(
+        direction === "up"
+          ? `Brought ${target.name} forward.`
+          : `Sent ${target.name} backward.`
+      );
+    }
   }
+
+  const overlayKeyActionsRef = useRef({
+    nudge: (_dx: number, _dy: number) => {},
+    scaleByDelta: (_deltaPercent: number) => {},
+    removeSelected: () => {}
+  });
+  overlayKeyActionsRef.current = {
+    nudge: (dx, dy) => {
+      transformSelectedOverlay(
+        (item, cw, ch) => moveOverlayItem(item, dx, dy, cw, ch),
+        updated => `Moved ${updated.name} to X ${Math.round(updated.x)} px, Y ${Math.round(updated.y)} px.`
+      );
+    },
+    scaleByDelta: deltaPercent => {
+      transformSelectedOverlay(
+        (item, cw, ch) => scaleOverlayItem(item, getOverlayScalePercent(item) + deltaPercent, cw, ch),
+        updated => `Scaled ${updated.name} to ${getOverlayScalePercent(updated)}%.`
+      );
+    },
+    removeSelected: () => {
+      const selId = overlaySelectedIdRef.current;
+      if (selId) {
+        removeOverlayItem(selId);
+      }
+    }
+  };
 
   function cancelOverlayStage() {
     overlayDragRef.current = null;
@@ -5784,48 +5984,66 @@ export default function App() {
     ctx.restore();
   }
 
+  function getOrRasterizeSegmentPreviewCanvas(patch: MaskPatch): HTMLCanvasElement | null {
+    const cached = segmentPreviewCanvasCacheRef.current;
+    if (cached && cached.patch === patch) {
+      return cached.canvas;
+    }
+    const { rect, data } = patch;
+    if (rect.w <= 0 || rect.h <= 0) {
+      segmentPreviewCanvasCacheRef.current = null;
+      return null;
+    }
+    const off = document.createElement("canvas");
+    off.width = rect.w;
+    off.height = rect.h;
+    const octx = off.getContext("2d");
+    if (!octx) return null;
+    const img = octx.createImageData(rect.w, rect.h);
+    const w = rect.w;
+    const h = rect.h;
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const idx = row + x;
+        if (data[idx] === 0) continue;
+        const isEdge =
+          x === 0 ||
+          y === 0 ||
+          x === w - 1 ||
+          y === h - 1 ||
+          data[idx - 1] === 0 ||
+          data[idx + 1] === 0 ||
+          data[idx - w] === 0 ||
+          data[idx + w] === 0;
+        const off4 = idx * 4;
+        img.data[off4] = 112;
+        img.data[off4 + 1] = 223;
+        img.data[off4 + 2] = 185;
+        img.data[off4 + 3] = isEdge ? 235 : 102;
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    segmentPreviewCanvasCacheRef.current = { patch, canvas: off };
+    return off;
+  }
+
   function drawSegmentPreview(
     ctx: CanvasRenderingContext2D,
     cw: number,
     ch: number,
-    patch: MaskPatch | null,
+    preview: SegmentPreviewOverlay | null,
     points: readonly SegmentPromptPoint[],
     renderedScale: number = getOverlayRenderedScale()
   ) {
-    if (patch && patch.rect.w > 0 && patch.rect.h > 0) {
-      const { rect, data } = patch;
-      const off = document.createElement("canvas");
-      off.width = rect.w;
-      off.height = rect.h;
-      const octx = off.getContext("2d");
-      if (octx) {
-        const img = octx.createImageData(rect.w, rect.h);
-        const w = rect.w;
-        const h = rect.h;
-        for (let y = 0; y < h; y++) {
-          const row = y * w;
-          for (let x = 0; x < w; x++) {
-            const idx = row + x;
-            if (data[idx] === 0) continue;
-            const isEdge =
-              x === 0 ||
-              y === 0 ||
-              x === w - 1 ||
-              y === h - 1 ||
-              data[idx - 1] === 0 ||
-              data[idx + 1] === 0 ||
-              data[idx - w] === 0 ||
-              data[idx + w] === 0;
-            const off4 = idx * 4;
-            img.data[off4] = 112;
-            img.data[off4 + 1] = 223;
-            img.data[off4 + 2] = 185;
-            img.data[off4 + 3] = isEdge ? 235 : 102;
-          }
-        }
-        octx.putImageData(img, 0, 0);
-        ctx.drawImage(off, rect.x, rect.y);
+    if (preview && preview.patch.rect.w > 0 && preview.patch.rect.h > 0) {
+      const off = getOrRasterizeSegmentPreviewCanvas(preview.patch);
+      if (off) {
+        const { destRect } = preview;
+        ctx.drawImage(off, destRect.x, destRect.y, destRect.w, destRect.h);
       }
+    } else {
+      segmentPreviewCanvasCacheRef.current = null;
     }
 
     if (points.length === 0) return;
@@ -5863,12 +6081,14 @@ export default function App() {
   useEffect(() => {
     if (workspace !== "restore" || showResult || !fileName) return;
     if (tool !== "object") return;
-    if (segmentPoints.length === 0 && !segmentPreviewPatch) {
+    const activePreview = segmentPreviewPatch ?? segmentHoverPreviewRef.current;
+    if (segmentPoints.length === 0 && !activePreview) {
+      segmentPreviewCanvasCacheRef.current = null;
       paintOverlay(null);
       return;
     }
     paintOverlay(null, (ctx, cw, ch) => {
-      drawSegmentPreview(ctx, cw, ch, segmentPreviewPatch, segmentPoints);
+      drawSegmentPreview(ctx, cw, ch, activePreview, segmentPoints);
     });
   }, [workspace, showResult, fileName, tool, segmentPoints, segmentPreviewPatch, zoom, showMask, paintOverlay]);
 
@@ -6538,6 +6758,90 @@ export default function App() {
     return { base, out };
   }, []);
 
+  const getEditMaskProxyDims = useCallback((nativeW: number, nativeH: number) => {
+    const stage = stageRef.current;
+    return computePreviewProxyDimensions(
+      nativeW,
+      nativeH,
+      stage?.clientWidth,
+      stage?.clientHeight,
+      window.devicePixelRatio || 1,
+      EDIT_MASK_PROXY_MAX_EDGE
+    );
+  }, []);
+
+  const ensureEditMaskProxyCanvases = useCallback((pw: number, ph: number) => {
+    if (pw <= 0 || ph <= 0) return null;
+    if (!editMaskProxyBaseCanvasRef.current) {
+      editMaskProxyBaseCanvasRef.current = document.createElement("canvas");
+    }
+    if (!editMaskProxyCanvasRef.current) {
+      editMaskProxyCanvasRef.current = document.createElement("canvas");
+    }
+    if (!editMaskOverlayTintCanvasRef.current) {
+      editMaskOverlayTintCanvasRef.current = document.createElement("canvas");
+    }
+    const proxyBase = editMaskProxyBaseCanvasRef.current;
+    const proxyOut = editMaskProxyCanvasRef.current;
+    const tintCanvas = editMaskOverlayTintCanvasRef.current;
+    if (proxyBase.width !== pw || proxyBase.height !== ph) {
+      proxyBase.width = pw;
+      proxyBase.height = ph;
+      const pbctx = proxyBase.getContext("2d", { willReadFrequently: true })!;
+      pbctx.fillStyle = "white";
+      pbctx.fillRect(0, 0, pw, ph);
+      editMaskProxyBaseSyncedRef.current = false;
+    }
+    if (proxyOut.width !== pw || proxyOut.height !== ph) {
+      proxyOut.width = pw;
+      proxyOut.height = ph;
+      const poctx = proxyOut.getContext("2d", { willReadFrequently: true })!;
+      poctx.fillStyle = "white";
+      poctx.fillRect(0, 0, pw, ph);
+    }
+    if (tintCanvas.width !== pw || tintCanvas.height !== ph) {
+      tintCanvas.width = pw;
+      tintCanvas.height = ph;
+      editMaskOverlayTintImgRef.current = null;
+    }
+    return { proxyBase, proxyOut, tintCanvas };
+  }, []);
+
+  const syncEditMaskProxyFromCanvas = useCallback(
+    (srcCanvas: HTMLCanvasElement, nativeW: number, nativeH: number) => {
+      const { width: pw, height: ph } = getEditMaskProxyDims(nativeW, nativeH);
+      const proxies = ensureEditMaskProxyCanvases(pw, ph);
+      if (!proxies) return null;
+      const poctx = proxies.proxyOut.getContext("2d", { willReadFrequently: true })!;
+      poctx.fillStyle = "white";
+      poctx.fillRect(0, 0, pw, ph);
+      poctx.imageSmoothingEnabled = true;
+      poctx.imageSmoothingQuality = "high";
+      poctx.drawImage(srcCanvas, 0, 0, srcCanvas.width, srcCanvas.height, 0, 0, pw, ph);
+      return proxies.proxyOut;
+    },
+    [ensureEditMaskProxyCanvases, getEditMaskProxyDims]
+  );
+
+  const ensureEditMaskProxyBaseSynced = useCallback(
+    (baseCanvas: HTMLCanvasElement, nativeW: number, nativeH: number) => {
+      const { width: pw, height: ph } = getEditMaskProxyDims(nativeW, nativeH);
+      const proxies = ensureEditMaskProxyCanvases(pw, ph);
+      if (!proxies) return null;
+      if (!editMaskProxyBaseSyncedRef.current) {
+        const pbctx = proxies.proxyBase.getContext("2d", { willReadFrequently: true })!;
+        pbctx.fillStyle = "white";
+        pbctx.fillRect(0, 0, pw, ph);
+        pbctx.imageSmoothingEnabled = true;
+        pbctx.imageSmoothingQuality = "high";
+        pbctx.drawImage(baseCanvas, 0, 0, baseCanvas.width, baseCanvas.height, 0, 0, pw, ph);
+        editMaskProxyBaseSyncedRef.current = true;
+      }
+      return { ...proxies, pw, ph };
+    },
+    [ensureEditMaskProxyCanvases, getEditMaskProxyDims]
+  );
+
   const syncEditMaskHistoryFlags = useCallback(() => {
     setEditMaskCanUndo(editMaskCommandIdxRef.current > 0);
     setEditMaskCanRedo(editMaskCommandIdxRef.current < editMaskCommandsRef.current.length);
@@ -6552,29 +6856,36 @@ export default function App() {
     const h = overlay.height;
     ctx.clearRect(0, 0, w, h);
 
-    const outMask = editMaskCanvasRef.current;
-    if (
-      editMaskShowOverlayRef.current &&
-      !editShowBefore &&
-      outMask &&
-      outMask.width === w &&
-      outMask.height === h &&
-      editMaskBoundsRef.current
-    ) {
-      const mctx = outMask.getContext("2d", { willReadFrequently: true });
-      if (mctx) {
-        const src = mctx.getImageData(0, 0, w, h);
-        const img = ctx.createImageData(w, h);
-        for (let i = 0; i < src.data.length; i += 4) {
-          const strength = 255 - src.data[i];
-          if (strength > 1) {
-            img.data[i] = 255;
-            img.data[i + 1] = 65;
-            img.data[i + 2] = 75;
-            img.data[i + 3] = Math.round((strength / 255) * 125);
+    if (editMaskShowOverlayRef.current && !editShowBefore && editMaskBoundsRef.current) {
+      let proxyMask = editMaskProxyCanvasRef.current;
+      const fullMask = editMaskCanvasRef.current;
+      if (!proxyMask && fullMask && fullMask.width === w && fullMask.height === h) {
+        proxyMask = syncEditMaskProxyFromCanvas(fullMask, w, h);
+      }
+      if (proxyMask && proxyMask.width > 0 && proxyMask.height > 0) {
+        const pw = proxyMask.width;
+        const ph = proxyMask.height;
+        const proxies = ensureEditMaskProxyCanvases(pw, ph);
+        const mctx = proxyMask.getContext("2d", { willReadFrequently: true });
+        if (proxies && mctx) {
+          const tintCtx = proxies.tintCanvas.getContext("2d");
+          if (tintCtx) {
+            if (
+              !editMaskOverlayTintImgRef.current ||
+              editMaskOverlayTintImgRef.current.width !== pw ||
+              editMaskOverlayTintImgRef.current.height !== ph
+            ) {
+              editMaskOverlayTintImgRef.current = tintCtx.createImageData(pw, ph);
+            }
+            const src = mctx.getImageData(0, 0, pw, ph);
+            tintMaskRgbaToOverlay(src.data, editMaskOverlayTintImgRef.current.data);
+            tintCtx.putImageData(editMaskOverlayTintImgRef.current, 0, 0);
+            ctx.save();
+            ctx.imageSmoothingEnabled = true;
+            ctx.drawImage(proxies.tintCanvas, 0, 0, pw, ph, 0, 0, w, h);
+            ctx.restore();
           }
         }
-        ctx.putImageData(img, 0, 0);
       }
     }
 
@@ -6584,7 +6895,7 @@ export default function App() {
     } else if (editRadialGradientRef.current) {
       drawRadialGradientOverlay(ctx, editRadialGradientRef.current, renderedScale);
     }
-  }, [editShowBefore]);
+  }, [editShowBefore, ensureEditMaskProxyCanvases, syncEditMaskProxyFromCanvas]);
 
   const syncEditMaskOutput = useCallback(
     (featherRadius: number, baseBounds?: Rect | null) => {
@@ -6596,25 +6907,95 @@ export default function App() {
       const octx = out.getContext("2d", { willReadFrequently: true })!;
       octx.drawImage(base, 0, 0);
 
+      if (baseBounds !== undefined) {
+        editMaskBaseBoundsRef.current = baseBounds;
+      }
+      const effectiveBaseBounds =
+        baseBounds !== undefined ? baseBounds : editMaskBaseBoundsRef.current;
+
       let nextBounds: Rect | null;
       if (featherRadius > 0) {
-        const res = applyFeatherToCanvas(octx, out.width, out.height, featherRadius, baseBounds);
-        nextBounds = res.nextBounds ?? scanMaskBoundsFromCanvas(octx, out.width, out.height);
+        if (effectiveBaseBounds === null) {
+          nextBounds = null;
+        } else {
+          const res = applyFeatherToCanvas(
+            octx,
+            out.width,
+            out.height,
+            featherRadius,
+            effectiveBaseBounds
+          );
+          nextBounds = res.nextBounds;
+        }
       } else {
         nextBounds =
-          baseBounds !== undefined
-            ? baseBounds
+          effectiveBaseBounds !== undefined
+            ? effectiveBaseBounds
             : scanMaskBoundsFromCanvas(octx, out.width, out.height);
       }
 
+      editMaskFullResDirtyRef.current = false;
       editMaskBoundsRef.current = nextBounds;
+      syncEditMaskProxyFromCanvas(out, out.width, out.height);
       setHasEditMask(Boolean(nextBounds));
       invalidateMaskProxy();
       setEditMaskVersion(v => v + 1);
       paintEditMaskOverlay();
     },
-    [ensureEditMaskCanvases, invalidateMaskProxy, paintEditMaskOverlay]
+    [ensureEditMaskCanvases, invalidateMaskProxy, paintEditMaskOverlay, syncEditMaskProxyFromCanvas]
   );
+
+  const flushPendingEditMaskFullResCommit = useCallback(() => {
+    if (editMaskRafRef.current !== null) {
+      cancelAnimationFrame(editMaskRafRef.current);
+      editMaskRafRef.current = null;
+    }
+    if (!editMaskFullResDirtyRef.current) return;
+    editMaskFullResDirtyRef.current = false;
+
+    const img = imageCanvas.current;
+    if (!img || img.width <= 0 || img.height <= 0) return;
+    const canvases = ensureEditMaskCanvases(img.width, img.height);
+    if (!canvases) return;
+
+    if (editRadialGradientRef.current) {
+      const rg = editRadialGradientRef.current;
+      const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+      const res = applyRadialGradientToCanvas(
+        bctx,
+        canvases.base.width,
+        canvases.base.height,
+        rg.center,
+        rg.radius,
+        rg.feather,
+        Boolean(rg.inverted)
+      );
+      editMaskProxyBaseSyncedRef.current = false;
+      syncEditMaskOutput(0, res.nextBounds);
+      return;
+    }
+
+    if (editLinearGradientRef.current) {
+      const lg = editLinearGradientRef.current;
+      const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+      const res = applyLinearGradientToCanvas(
+        bctx,
+        canvases.base.width,
+        canvases.base.height,
+        lg.start,
+        lg.end,
+        editMaskFeatherRef.current,
+        Boolean(lg.inverted)
+      );
+      editMaskProxyBaseSyncedRef.current = false;
+      syncEditMaskOutput(0, res.nextBounds);
+      return;
+    }
+
+    syncEditMaskOutput(editMaskFeatherRef.current, editMaskBaseBoundsRef.current);
+  }, [ensureEditMaskCanvases, syncEditMaskOutput]);
+
+  flushEditMaskFullResRef.current = flushPendingEditMaskFullResCommit;
 
   const pushEditMaskCommand = useCallback(
     (cmd: MaskCommand) => {
@@ -6633,10 +7014,12 @@ export default function App() {
           cpCtx.fillStyle = "white";
           cpCtx.fillRect(0, 0, w, h);
           editMaskCheckpointRef.current = cp;
+          editMaskCheckpointBoundsRef.current = null;
         }
         if (overflow.kind !== "feather") {
           const cpCtx = editMaskCheckpointRef.current.getContext("2d", { willReadFrequently: true })!;
           drawCommand(cpCtx, overflow, w, h);
+          editMaskCheckpointBoundsRef.current = undefined;
         }
       }
       editMaskCommandsRef.current = next;
@@ -6648,6 +7031,12 @@ export default function App() {
 
   const replayEditMask = useCallback(
     (count: number) => {
+      if (editMaskRafRef.current !== null) {
+        cancelAnimationFrame(editMaskRafRef.current);
+        editMaskRafRef.current = null;
+      }
+      editMaskFullResDirtyRef.current = false;
+      editMaskProxyBaseSyncedRef.current = false;
       const img = imageCanvas.current;
       if (!img || img.width <= 0 || img.height <= 0) return;
       const canvases = ensureEditMaskCanvases(img.width, img.height);
@@ -6694,9 +7083,10 @@ export default function App() {
 
       const baseBounds = replayMaskCommands(bctx, base.width, base.height, nonFeatherCmds, {
         checkpointMask: editMaskCheckpointRef.current,
-        checkpointBounds: editMaskCheckpointRef.current ? undefined : null
+        checkpointBounds: editMaskCheckpointRef.current ? editMaskCheckpointBoundsRef.current : null
       });
 
+      editMaskBaseBoundsRef.current = baseBounds;
       editLinearGradientRef.current = lastLinear;
       editRadialGradientRef.current = lastRadial;
       setEditLinearGradient(lastLinear);
@@ -6728,6 +7118,14 @@ export default function App() {
   redoEditMaskRef.current = redoEditMask;
 
   const clearEditMask = useCallback(() => {
+    if (editMaskRafRef.current !== null) {
+      cancelAnimationFrame(editMaskRafRef.current);
+      editMaskRafRef.current = null;
+    }
+    editMaskFullResDirtyRef.current = false;
+    editMaskProxyBaseSyncedRef.current = false;
+    editMaskBaseBoundsRef.current = null;
+    editMaskCheckpointBoundsRef.current = null;
     const img = imageCanvas.current;
     if (!img || img.width <= 0 || img.height <= 0) return;
     const canvases = ensureEditMaskCanvases(img.width, img.height);
@@ -6748,12 +7146,16 @@ export default function App() {
   }, [ensureEditMaskCanvases, pushEditMaskCommand, syncEditMaskOutput]);
 
   const invertEditMask = useCallback(() => {
+    flushPendingEditMaskFullResCommit();
     const img = imageCanvas.current;
     if (!img || img.width <= 0 || img.height <= 0) return;
     const canvases = ensureEditMaskCanvases(img.width, img.height);
     if (!canvases) return;
     const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
-    drawCommand(bctx, { kind: "invert" }, canvases.base.width, canvases.base.height);
+    const invRes = drawCommand(bctx, { kind: "invert" }, canvases.base.width, canvases.base.height);
+    const nextBaseBounds = invRes.nextBounds ?? null;
+    editMaskBaseBoundsRef.current = nextBaseBounds;
+    editMaskProxyBaseSyncedRef.current = false;
     if (editLinearGradientRef.current) {
       const next = { ...editLinearGradientRef.current, inverted: !editLinearGradientRef.current.inverted };
       editLinearGradientRef.current = next;
@@ -6766,11 +7168,17 @@ export default function App() {
     }
     pushEditMaskCommand({ kind: "invert" });
     const postFeather = editRadialGradientRef.current ? 0 : editMaskFeatherRef.current;
-    syncEditMaskOutput(postFeather);
+    syncEditMaskOutput(postFeather, nextBaseBounds);
     setMessage("Local Edit mask inverted.");
-  }, [ensureEditMaskCanvases, pushEditMaskCommand, syncEditMaskOutput]);
+  }, [ensureEditMaskCanvases, flushPendingEditMaskFullResCommit, pushEditMaskCommand, syncEditMaskOutput]);
 
   const copyRestoreMaskToEdit = useCallback(() => {
+    if (editMaskRafRef.current !== null) {
+      cancelAnimationFrame(editMaskRafRef.current);
+      editMaskRafRef.current = null;
+    }
+    editMaskFullResDirtyRef.current = false;
+    editMaskProxyBaseSyncedRef.current = false;
     const restoreMask = maskCanvas.current;
     const img = imageCanvas.current;
     if (!restoreMask || !img || !maskBoundsRef.current) return;
@@ -6781,7 +7189,13 @@ export default function App() {
     cp.width = img.width;
     cp.height = img.height;
     cp.getContext("2d", { willReadFrequently: true })!.drawImage(restoreMask, 0, 0, img.width, img.height);
+    const copiedBounds =
+      restoreMask.width === img.width && restoreMask.height === img.height
+        ? clampRect(maskBoundsRef.current, img.width, img.height)
+        : scaleRectToProxy(maskBoundsRef.current, restoreMask.width, restoreMask.height, img.width, img.height);
     editMaskCheckpointRef.current = cp;
+    editMaskCheckpointBoundsRef.current = copiedBounds;
+    editMaskBaseBoundsRef.current = copiedBounds;
     editMaskCommandsRef.current = [];
     editMaskCommandIdxRef.current = 0;
     editLinearGradientRef.current = null;
@@ -6790,7 +7204,7 @@ export default function App() {
     setEditRadialGradient(null);
     const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
     bctx.drawImage(cp, 0, 0);
-    syncEditMaskOutput(editMaskFeatherRef.current);
+    syncEditMaskOutput(editMaskFeatherRef.current, copiedBounds);
     syncEditMaskHistoryFlags();
     setMessage("Copied Restore mask into Edit. Local mask edits stay isolated from Restore.");
   }, [ensureEditMaskCanvases, syncEditMaskHistoryFlags, syncEditMaskOutput]);
@@ -6800,6 +7214,7 @@ export default function App() {
       const clamped = Math.max(0, Math.min(100, Math.round(nextRadius)));
       editMaskFeatherRef.current = clamped;
       setEditMaskFeather(clamped);
+      editMaskFullResDirtyRef.current = true;
 
       if (editMaskRafRef.current !== null) {
         cancelAnimationFrame(editMaskRafRef.current);
@@ -6813,49 +7228,90 @@ export default function App() {
           const nextRad: RadialGradientSpec = { ...editRadialGradientRef.current, feather: clamped };
           editRadialGradientRef.current = nextRad;
           setEditRadialGradient(nextRad);
-          const canvases = ensureEditMaskCanvases(img.width, img.height);
-          if (!canvases) return;
-          const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
-          const res = applyRadialGradientToCanvas(
-            bctx,
-            canvases.base.width,
-            canvases.base.height,
+          const { width: pw, height: ph } = getEditMaskProxyDims(img.width, img.height);
+          const proxies = ensureEditMaskProxyCanvases(pw, ph);
+          if (!proxies) return;
+          const poctx = proxies.proxyOut.getContext("2d", { willReadFrequently: true })!;
+          const res = renderRadialGradientMaskProxy(
+            poctx,
+            img.width,
+            img.height,
+            pw,
+            ph,
             nextRad.center,
             nextRad.radius,
             nextRad.feather,
             Boolean(nextRad.inverted)
           );
-          syncEditMaskOutput(0, res.nextBounds);
+          editMaskBoundsRef.current = res.nativeBounds;
+          setHasEditMask(Boolean(res.nativeBounds));
+          invalidateMaskProxy();
+          setEditMaskVersion(v => v + 1);
+          paintEditMaskOverlay();
           return;
         }
 
         if (editLinearGradientRef.current) {
           const lg = editLinearGradientRef.current;
-          const canvases = ensureEditMaskCanvases(img.width, img.height);
-          if (!canvases) return;
-          const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
-          const res = applyLinearGradientToCanvas(
-            bctx,
-            canvases.base.width,
-            canvases.base.height,
+          const { width: pw, height: ph } = getEditMaskProxyDims(img.width, img.height);
+          const proxies = ensureEditMaskProxyCanvases(pw, ph);
+          if (!proxies) return;
+          const poctx = proxies.proxyOut.getContext("2d", { willReadFrequently: true })!;
+          const res = renderLinearGradientMaskProxy(
+            poctx,
+            img.width,
+            img.height,
+            pw,
+            ph,
             lg.start,
             lg.end,
             clamped,
             Boolean(lg.inverted)
           );
-          syncEditMaskOutput(0, res.nextBounds);
+          editMaskBoundsRef.current = res.nativeBounds;
+          setHasEditMask(Boolean(res.nativeBounds));
+          invalidateMaskProxy();
+          setEditMaskVersion(v => v + 1);
+          paintEditMaskOverlay();
           return;
         }
 
-        if (editMaskBoundsRef.current) {
-          syncEditMaskOutput(clamped);
+        if (editMaskBaseBoundsRef.current || editMaskBoundsRef.current) {
+          const canvases = ensureEditMaskCanvases(img.width, img.height);
+          if (!canvases) return;
+          const synced = ensureEditMaskProxyBaseSynced(canvases.base, img.width, img.height);
+          if (!synced) return;
+          const poctx = synced.proxyOut.getContext("2d", { willReadFrequently: true })!;
+          const res = renderFeatheredMaskProxy(
+            synced.proxyBase,
+            poctx,
+            img.width,
+            img.height,
+            synced.pw,
+            synced.ph,
+            clamped,
+            editMaskBaseBoundsRef.current
+          );
+          editMaskBoundsRef.current = res.nativeBounds;
+          setHasEditMask(Boolean(res.nativeBounds));
+          invalidateMaskProxy();
+          setEditMaskVersion(v => v + 1);
+          paintEditMaskOverlay();
         }
       });
     },
-    [ensureEditMaskCanvases, syncEditMaskOutput]
+    [
+      ensureEditMaskCanvases,
+      ensureEditMaskProxyBaseSynced,
+      ensureEditMaskProxyCanvases,
+      getEditMaskProxyDims,
+      invalidateMaskProxy,
+      paintEditMaskOverlay
+    ]
   );
 
   const commitEditMaskFeather = useCallback(() => {
+    flushPendingEditMaskFullResCommit();
     const val = editMaskFeatherRef.current;
     if (val === editMaskFeatherCommittedRef.current) return;
     editMaskFeatherCommittedRef.current = val;
@@ -6880,7 +7336,7 @@ export default function App() {
     } else if (editMaskBoundsRef.current) {
       pushEditMaskCommand({ kind: "feather", radius: val });
     }
-  }, [pushEditMaskCommand]);
+  }, [flushPendingEditMaskFullResCommit, pushEditMaskCommand]);
 
   const showEditMaskOverlay =
     workspace === "edit" &&
@@ -7836,7 +8292,10 @@ export default function App() {
     } else if (workspace === "restore" && !showResult) {
       setPickingRetouchSource(false);
       const hasActiveSegmentDraft =
-        tool === "object" && (segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current));
+        tool === "object" &&
+        (segmentPointsRef.current.length > 0 ||
+          Boolean(segmentPreviewPatchRef.current) ||
+          Boolean(segmentHoverPreviewRef.current));
       if (!hasActiveSegmentDraft) {
         paintOverlay(null);
       }
@@ -8947,16 +9406,21 @@ export default function App() {
       if (
         label === 1 &&
         segmentPointsRef.current.length === 0 &&
-        hoverSnap?.patch &&
+        hoverSnap?.preview &&
         Math.hypot(p.x - hoverSnap.x, p.y - hoverSnap.y) <= 6
       ) {
         segmentHoverPendingRef.current = null;
         segmentHoverResultRef.current = null;
+        segmentHoverPreviewRef.current = null;
+        segmentHoverLastPtRef.current = null;
         const lockedPoints: SegmentPromptPoint[] = [{ x: p.x, y: p.y, label: 1 }];
         segmentPointsRef.current = lockedPoints;
         setSegmentPoints(lockedPoints);
-        segmentPreviewPatchRef.current = hoverSnap.patch;
-        setSegmentPreviewPatch(hoverSnap.patch);
+        segmentPreviewPatchRef.current = hoverSnap.preview;
+        setSegmentPreviewPatch(hoverSnap.preview);
+        if (hoverSnap.preview.isPreview) {
+          void startSegmentMaterialize(hoverSnap.preview);
+        }
         setStatus("ready");
         setMessage("Object selected · Click ✦ Restore to remove, or click to refine.");
         return;
@@ -9257,6 +9721,7 @@ export default function App() {
       }
 
       // Brush or Eraser on dedicated Edit mask canvas
+      flushPendingEditMaskFullResCommit();
       editLinearGradientRef.current = null;
       editRadialGradientRef.current = null;
       setEditLinearGradient(null);
@@ -9265,13 +9730,50 @@ export default function App() {
       editMaskStrokePtsRef.current = [p];
       const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
       const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
+      const isEraser = editMaskTool === "eraser";
       const brushFlow = Math.max(1, Math.min(100, Math.round(editMaskFlow)));
-      drawDab(bctx, p.x, p.y, editMaskBrushSize / 2, editMaskTool === "eraser", brushHardness, brushFlow);
+      drawDab(bctx, p.x, p.y, editMaskBrushSize / 2, isEraser, brushHardness, brushFlow);
       const r = Math.ceil(editMaskBrushSize / 2) + 2;
-      const dirty: Rect = { x: p.x - r, y: p.y - r, w: r * 2, h: r * 2 };
-      const nextBaseBounds =
-        editMaskTool === "brush" ? mergeBounds(editMaskBoundsRef.current, dirty) : undefined;
-      syncEditMaskOutput(editMaskFeatherRef.current, nextBaseBounds);
+      const dirty = clampRect({ x: p.x - r, y: p.y - r, w: r * 2, h: r * 2 }, cw, ch);
+      if (!isEraser && dirty) {
+        editMaskBaseBoundsRef.current = mergeBounds(editMaskBaseBoundsRef.current, dirty);
+      }
+
+      const { width: pw, height: ph } = getEditMaskProxyDims(cw, ch);
+      const proxies = ensureEditMaskProxyCanvases(pw, ph);
+      if (proxies) {
+        if (!editMaskProxyBaseSyncedRef.current) {
+          const pbctx = proxies.proxyBase.getContext("2d", { willReadFrequently: true })!;
+          pbctx.fillStyle = "white";
+          pbctx.fillRect(0, 0, pw, ph);
+          pbctx.imageSmoothingEnabled = true;
+          pbctx.imageSmoothingQuality = "high";
+          pbctx.drawImage(canvases.base, 0, 0, cw, ch, 0, 0, pw, ph);
+          editMaskProxyBaseSyncedRef.current = true;
+        } else {
+          const pbctx = proxies.proxyBase.getContext("2d", { willReadFrequently: true })!;
+          const pp = scalePointToProxy(p, cw, ch, pw, ph);
+          const pr = Math.max(0.5, scaleRadiusToProxy(editMaskBrushSize / 2, cw, ch, pw, ph));
+          drawDab(pbctx, pp.x, pp.y, pr, isEraser, brushHardness, brushFlow);
+        }
+        editMaskFullResDirtyRef.current = true;
+        const poctx = proxies.proxyOut.getContext("2d", { willReadFrequently: true })!;
+        const res = renderFeatheredMaskProxy(
+          proxies.proxyBase,
+          poctx,
+          cw,
+          ch,
+          pw,
+          ph,
+          editMaskFeatherRef.current,
+          editMaskBaseBoundsRef.current
+        );
+        editMaskBoundsRef.current = res.nativeBounds;
+        setHasEditMask(Boolean(res.nativeBounds));
+        invalidateMaskProxy();
+        setEditMaskVersion(v => v + 1);
+        paintEditMaskOverlay();
+      }
       return;
     }
 
@@ -9563,7 +10065,12 @@ export default function App() {
         segmentPointsRef.current.length === 0 &&
         segmentEmbeddingVersionRef.current === sourceImageVersionRef.current
       ) {
-        runSegmentHoverPreview(pointerPosition(e));
+        const pt = pointerPosition(e);
+        const baseW = imageCanvas.current?.width ?? 0;
+        const baseH = imageCanvas.current?.height ?? 0;
+        if (shouldTriggerSegmentHoverDecode(pt, segmentHoverLastPtRef.current, baseW, baseH)) {
+          runSegmentHoverPreview(pt);
+        }
       } else if (isFacePickerOverlayActive && !spaceDown && !isHandPan) {
         const p = pointerPosition(e);
         const hitIdx = hitTestDetectedFace(
@@ -9797,23 +10304,32 @@ export default function App() {
         }
         editLinearGradientRef.current = nextGrad;
         setEditLinearGradient(nextGrad);
+        editMaskFullResDirtyRef.current = true;
         if (editMaskRafRef.current === null) {
           editMaskRafRef.current = requestAnimationFrame(() => {
             editMaskRafRef.current = null;
             const cur = editLinearGradientRef.current;
-            const c = editMaskBaseCanvasRef.current;
-            if (!cur || !c) return;
-            const bctx = c.getContext("2d", { willReadFrequently: true })!;
-            const res = applyLinearGradientToCanvas(
-              bctx,
+            if (!cur) return;
+            const { width: pw, height: ph } = getEditMaskProxyDims(cw, ch);
+            const proxies = ensureEditMaskProxyCanvases(pw, ph);
+            if (!proxies) return;
+            const poctx = proxies.proxyOut.getContext("2d", { willReadFrequently: true })!;
+            const res = renderLinearGradientMaskProxy(
+              poctx,
               cw,
               ch,
+              pw,
+              ph,
               cur.start,
               cur.end,
               editMaskFeatherRef.current,
               Boolean(cur.inverted)
             );
-            syncEditMaskOutput(0, res.nextBounds);
+            editMaskBoundsRef.current = res.nativeBounds;
+            setHasEditMask(Boolean(res.nativeBounds));
+            invalidateMaskProxy();
+            setEditMaskVersion(v => v + 1);
+            paintEditMaskOverlay();
           });
         }
         return;
@@ -9843,23 +10359,32 @@ export default function App() {
         }
         editRadialGradientRef.current = nextGrad;
         setEditRadialGradient(nextGrad);
+        editMaskFullResDirtyRef.current = true;
         if (editMaskRafRef.current === null) {
           editMaskRafRef.current = requestAnimationFrame(() => {
             editMaskRafRef.current = null;
             const cur = editRadialGradientRef.current;
-            const c = editMaskBaseCanvasRef.current;
-            if (!cur || !c) return;
-            const bctx = c.getContext("2d", { willReadFrequently: true })!;
-            const res = applyRadialGradientToCanvas(
-              bctx,
+            if (!cur) return;
+            const { width: pw, height: ph } = getEditMaskProxyDims(cw, ch);
+            const proxies = ensureEditMaskProxyCanvases(pw, ph);
+            if (!proxies) return;
+            const poctx = proxies.proxyOut.getContext("2d", { willReadFrequently: true })!;
+            const res = renderRadialGradientMaskProxy(
+              poctx,
               cw,
               ch,
+              pw,
+              ph,
               cur.center,
               cur.radius,
               cur.feather,
               Boolean(cur.inverted)
             );
-            syncEditMaskOutput(0, res.nextBounds);
+            editMaskBoundsRef.current = res.nativeBounds;
+            setHasEditMask(Boolean(res.nativeBounds));
+            invalidateMaskProxy();
+            setEditMaskVersion(v => v + 1);
+            paintEditMaskOverlay();
           });
         }
         return;
@@ -9874,25 +10399,65 @@ export default function App() {
       editMaskStrokePtsRef.current.push(p);
       const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
       const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
+      const isEraser = editMaskTool === "eraser";
       const brushFlow = Math.max(1, Math.min(100, Math.round(editMaskFlow)));
-      drawStrokePath(bctx, [prev, p], editMaskBrushSize, editMaskTool === "eraser", brushHardness, brushFlow, true);
+      drawStrokePath(bctx, [prev, p], editMaskBrushSize, isEraser, brushHardness, brushFlow, true);
       const pad = Math.ceil(editMaskBrushSize / 2) + 2;
-      const dirty: Rect = {
-        x: Math.min(prev.x, p.x) - pad,
-        y: Math.min(prev.y, p.y) - pad,
-        w: Math.abs(p.x - prev.x) + pad * 2,
-        h: Math.abs(p.y - prev.y) + pad * 2
-      };
-      if (editMaskTool === "brush") {
-        editMaskBoundsRef.current = mergeBounds(editMaskBoundsRef.current, dirty);
+      const dirty = clampRect(
+        {
+          x: Math.min(prev.x, p.x) - pad,
+          y: Math.min(prev.y, p.y) - pad,
+          w: Math.abs(p.x - prev.x) + pad * 2,
+          h: Math.abs(p.y - prev.y) + pad * 2
+        },
+        cw,
+        ch
+      );
+      if (!isEraser && dirty) {
+        editMaskBaseBoundsRef.current = mergeBounds(editMaskBaseBoundsRef.current, dirty);
       }
+
+      const { width: pw, height: ph } = getEditMaskProxyDims(cw, ch);
+      const proxies = ensureEditMaskProxyCanvases(pw, ph);
+      if (proxies) {
+        if (!editMaskProxyBaseSyncedRef.current) {
+          const pbctx = proxies.proxyBase.getContext("2d", { willReadFrequently: true })!;
+          pbctx.fillStyle = "white";
+          pbctx.fillRect(0, 0, pw, ph);
+          pbctx.imageSmoothingEnabled = true;
+          pbctx.imageSmoothingQuality = "high";
+          pbctx.drawImage(canvases.base, 0, 0, cw, ch, 0, 0, pw, ph);
+          editMaskProxyBaseSyncedRef.current = true;
+        } else {
+          const pbctx = proxies.proxyBase.getContext("2d", { willReadFrequently: true })!;
+          const pPrev = scalePointToProxy(prev, cw, ch, pw, ph);
+          const pCur = scalePointToProxy(p, cw, ch, pw, ph);
+          const pBrush = Math.max(1, scaleRadiusToProxy(editMaskBrushSize, cw, ch, pw, ph));
+          drawStrokePath(pbctx, [pPrev, pCur], pBrush, isEraser, brushHardness, brushFlow, true);
+        }
+      }
+      editMaskFullResDirtyRef.current = true;
       if (editMaskRafRef.current === null) {
         editMaskRafRef.current = requestAnimationFrame(() => {
           editMaskRafRef.current = null;
-          syncEditMaskOutput(
+          const synced = ensureEditMaskProxyBaseSynced(canvases.base, cw, ch);
+          if (!synced) return;
+          const poctx = synced.proxyOut.getContext("2d", { willReadFrequently: true })!;
+          const res = renderFeatheredMaskProxy(
+            synced.proxyBase,
+            poctx,
+            cw,
+            ch,
+            synced.pw,
+            synced.ph,
             editMaskFeatherRef.current,
-            editMaskTool === "brush" ? editMaskBoundsRef.current : undefined
+            editMaskBaseBoundsRef.current
           );
+          editMaskBoundsRef.current = res.nativeBounds;
+          setHasEditMask(Boolean(res.nativeBounds));
+          invalidateMaskProxy();
+          setEditMaskVersion(v => v + 1);
+          paintEditMaskOverlay();
         });
       }
       return;
@@ -10163,6 +10728,8 @@ export default function App() {
             inverted: Boolean(cur.inverted)
           });
           editMaskFeatherCommittedRef.current = editMaskFeatherRef.current;
+          editMaskProxyBaseSyncedRef.current = false;
+          editMaskFullResDirtyRef.current = false;
           syncEditMaskOutput(0, res.nextBounds);
         }
         setEditMaskCursor("crosshair");
@@ -10192,6 +10759,8 @@ export default function App() {
             inverted: Boolean(cur.inverted)
           });
           editMaskFeatherCommittedRef.current = cur.feather;
+          editMaskProxyBaseSyncedRef.current = false;
+          editMaskFullResDirtyRef.current = false;
           syncEditMaskOutput(0, res.nextBounds);
         }
         setEditMaskCursor("crosshair");
@@ -10202,7 +10771,7 @@ export default function App() {
       editMaskLastPtRef.current = null;
       const pts = editMaskStrokePtsRef.current;
       editMaskStrokePtsRef.current = [];
-      if (pts.length > 0) {
+      if (pts.length > 0 && canvases) {
         const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
         const brushFlow = Math.max(1, Math.min(100, Math.round(editMaskFlow)));
         pushEditMaskCommand({
@@ -10213,7 +10782,17 @@ export default function App() {
           opacity: brushFlow,
           points: pts
         });
-        syncEditMaskOutput(editMaskFeatherRef.current);
+        if (editMaskTool === "eraser") {
+          const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+          editMaskBaseBoundsRef.current = scanMaskBoundsFromCanvas(
+            bctx,
+            canvases.base.width,
+            canvases.base.height,
+            editMaskBaseBoundsRef.current
+          );
+        }
+        editMaskFullResDirtyRef.current = false;
+        syncEditMaskOutput(editMaskFeatherRef.current, editMaskBaseBoundsRef.current);
       }
       return;
     }
@@ -10676,7 +11255,10 @@ export default function App() {
     } else if (draft.kind === "overlay") {
       void applyOverlays();
     } else if (draft.kind === "segment") {
-      applySegmentMask();
+      void applySegmentMask().then(() => {
+        switchWorkspace(targetTab, { skipDraftCleanup: true });
+      });
+      return;
     } else if (draft.kind === "color") {
       if (!applyAdjustments()) {
         return;
@@ -10741,7 +11323,7 @@ export default function App() {
       }
     }
 
-    if (workspace === "restore" && nextTab !== "restore" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
+    if (workspace === "restore" && nextTab !== "restore" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current || segmentHoverPreviewRef.current)) {
       clearSegmentDraft();
     }
     if (workspace === "restore" && nextTab !== "restore" && (dustPreMaskRef.current || dustPreviewPatchRef.current)) {
@@ -11258,6 +11840,7 @@ export default function App() {
   function applyAdjustments(): boolean {
     const state = docStatesRef.current[docStateIdxRef.current];
     if (!state?.canvas) return false;
+    flushPendingEditMaskFullResCommit();
     cancelPreviewFrame();
     clearEditPreviewCanvas();
     const activeEditMask =
@@ -12052,7 +12635,15 @@ export default function App() {
 
   function runSegmentDecodeTask(
     payload: Record<string, unknown>
-  ): Promise<{ imageVersion: number; patch: MaskPatch | null; iouScore: number; engine: Engine }> {
+  ): Promise<{
+    imageVersion: number;
+    patch: MaskPatch | null;
+    destRect: Rect | null;
+    isPreview: boolean;
+    decodeId: number;
+    iouScore: number;
+    engine: Engine;
+  }> {
     return runInferenceTask(payload, [], undefined, {
       defaultDownloadLabel: MODEL_CATALOG.samDecoder.displayName,
       handleTileProgress: false,
@@ -12062,14 +12653,75 @@ export default function App() {
         const patch: MaskPatch | null = rawPatch
           ? { rect: rawPatch.rect, data: new Uint8Array(rawPatch.data) }
           : null;
+        const rawDestRect = msg.destRect as Rect | null | undefined;
         return {
           imageVersion: Number(msg.imageVersion),
           patch,
+          destRect: rawDestRect ?? (patch ? patch.rect : null),
+          isPreview: Boolean(msg.isPreview),
+          decodeId: Number(msg.decodeId) || 0,
           iouScore: Number(msg.iouScore) || 0,
           engine: msg.engine as Engine
         };
       }
     });
+  }
+
+  function startSegmentMaterialize(preview: SegmentPreviewOverlay): Promise<MaskPatch | null> {
+    if (!preview.isPreview) {
+      return Promise.resolve(preview.patch);
+    }
+    const imageVersion = preview.imageVersion ?? sourceImageVersionRef.current;
+    const decodeId = preview.decodeId ?? 0;
+    const existing = segmentMaterializePromiseRef.current;
+    if (existing && existing.decodeId === decodeId && existing.imageVersion === imageVersion) {
+      return existing.promise;
+    }
+    const promise = runSegmentDecodeTask({
+      type: "segmentMaterialize",
+      imageVersion,
+      decodeId: decodeId > 0 ? decodeId : undefined
+    })
+      .then(decoded => {
+        if (
+          decoded.patch &&
+          sourceImageVersionRef.current === imageVersion &&
+          segmentPreviewPatchRef.current?.decodeId === decodeId
+        ) {
+          segmentPreviewPatchRef.current = {
+            ...segmentPreviewPatchRef.current,
+            patch: decoded.patch,
+            destRect: decoded.patch.rect,
+            isPreview: false
+          };
+        }
+        return decoded.patch;
+      })
+      .catch(async () => {
+        // Fallback: if worker logit cache was evicted by a concurrent hover, decode at full resolution.
+        if (
+          sourceImageVersionRef.current !== imageVersion ||
+          segmentPointsRef.current.length === 0
+        ) {
+          return null;
+        }
+        try {
+          const ortPath = new URL("ort/", window.location.href).href;
+          const decoded = await runSegmentDecodeTask({
+            type: "segmentDecode",
+            ortPath,
+            engine,
+            imageVersion,
+            points: segmentPointsRef.current
+          });
+          return decoded.patch;
+        } catch {
+          return null;
+        }
+      });
+
+    segmentMaterializePromiseRef.current = { decodeId, imageVersion, promise };
+    return promise;
   }
 
   async function encodeSegmentCanvas(params: {
@@ -12178,6 +12830,7 @@ export default function App() {
       return;
     }
 
+    segmentHoverLastPtRef.current = pt;
     segmentHoverInFlightRef.current = true;
     const ortPath = new URL("ort/", window.location.href).href;
     void runSegmentDecodeTask({
@@ -12185,7 +12838,9 @@ export default function App() {
       ortPath,
       engine,
       imageVersion,
-      points: [{ x: pt.x, y: pt.y, label: 1 }]
+      points: [{ x: pt.x, y: pt.y, label: 1 }],
+      previewMode: true,
+      maxDecodeDim: SAM_MASK_SIZE
     })
       .then(decoded => {
         if (
@@ -12195,9 +12850,25 @@ export default function App() {
           segmentPointsRef.current.length === 0 &&
           sourceImageVersionRef.current === imageVersion
         ) {
-          segmentHoverResultRef.current = { x: pt.x, y: pt.y, patch: decoded.patch };
-          segmentPreviewPatchRef.current = decoded.patch;
-          setSegmentPreviewPatch(decoded.patch);
+          const preview: SegmentPreviewOverlay | null = decoded.patch
+            ? {
+                patch: decoded.patch,
+                destRect: decoded.destRect ?? decoded.patch.rect,
+                isPreview: decoded.isPreview,
+                decodeId: decoded.decodeId,
+                imageVersion: decoded.imageVersion
+              }
+            : null;
+          segmentHoverResultRef.current = { x: pt.x, y: pt.y, preview };
+          segmentHoverPreviewRef.current = preview;
+          if (preview) {
+            paintOverlay(null, (ctx, cw, ch) => {
+              drawSegmentPreview(ctx, cw, ch, preview, segmentPointsRef.current);
+            });
+          } else {
+            segmentPreviewCanvasCacheRef.current = null;
+            paintOverlay(null);
+          }
         }
       })
       .catch(() => {
@@ -12215,7 +12886,11 @@ export default function App() {
           !showResult &&
           !busyRef.current
         ) {
-          runSegmentHoverPreview(pending);
+          const baseW = imageCanvas.current?.width ?? 0;
+          const baseH = imageCanvas.current?.height ?? 0;
+          if (shouldTriggerSegmentHoverDecode(pending, segmentHoverLastPtRef.current, baseW, baseH)) {
+            runSegmentHoverPreview(pending);
+          }
         }
       });
   }
@@ -12249,6 +12924,9 @@ export default function App() {
 
     segmentHoverPendingRef.current = null;
     segmentHoverResultRef.current = null;
+    segmentHoverPreviewRef.current = null;
+    segmentHoverLastPtRef.current = null;
+    segmentMaterializePromiseRef.current = null;
     segmentPointsRef.current = nextPoints;
     setSegmentPoints(nextPoints);
 
@@ -12292,8 +12970,17 @@ export default function App() {
       });
       if (cancelEpochRef.current !== runEpoch || sourceImageVersionRef.current !== imageVersion) return;
 
-      segmentPreviewPatchRef.current = decoded.patch;
-      setSegmentPreviewPatch(decoded.patch);
+      const nextPreview: SegmentPreviewOverlay | null = decoded.patch
+        ? {
+            patch: decoded.patch,
+            destRect: decoded.destRect ?? decoded.patch.rect,
+            isPreview: false,
+            decodeId: decoded.decodeId,
+            imageVersion: decoded.imageVersion
+          }
+        : null;
+      segmentPreviewPatchRef.current = nextPreview;
+      setSegmentPreviewPatch(nextPreview);
       setModelCacheRefreshToken(t => t + 1);
       setStatus("ready");
       if (decoded.patch) {
@@ -12348,33 +13035,44 @@ export default function App() {
     );
   }
 
-  function applySegmentMask() {
-    const patch = segmentPreviewPatchRef.current;
+  async function applySegmentMask(): Promise<boolean> {
+    const preview = segmentPreviewPatchRef.current;
     const mask = maskCanvas.current;
-    if (!patch || !mask || busy) return;
-    const mctx = mask.getContext("2d", { willReadFrequently: true });
-    if (!mctx) return;
-    const applied = applyMaskPatchToCanvas(mctx, mask.width, mask.height, patch, selectionMode);
-    if (applied) {
-      if (selectionMode === "add") {
-        const merged = mergeBounds(maskBoundsRef.current, applied);
-        maskBoundsRef.current = merged;
-        setMaskBounds(merged);
-      } else {
-        recomputeBoundsFromMask();
+    if (!preview || !mask || busyRef.current || segmentApplyingRef.current) return false;
+    segmentApplyingRef.current = true;
+    try {
+      const fullPatch = preview.isPreview ? await startSegmentMaterialize(preview) : preview.patch;
+      if (!fullPatch || !maskCanvas.current) return false;
+      const mctx = maskCanvas.current.getContext("2d", { willReadFrequently: true });
+      if (!mctx) return false;
+      const applied = applyMaskPatchToCanvas(
+        mctx,
+        maskCanvas.current.width,
+        maskCanvas.current.height,
+        fullPatch,
+        selectionMode
+      );
+      if (applied) {
+        if (selectionMode === "add") {
+          const merged = mergeBounds(maskBoundsRef.current, applied);
+          maskBoundsRef.current = merged;
+          setMaskBounds(merged);
+        } else {
+          recomputeBoundsFromMask();
+        }
+        pushCommand({ kind: "patch", rect: fullPatch.rect, data: fullPatch.data, mode: selectionMode });
       }
-      pushCommand({ kind: "patch", rect: patch.rect, data: patch.data, mode: selectionMode });
+      clearSegmentDraft();
+      setStatus("ready");
+      setMessage(
+        selectionMode === "add"
+          ? "Applied object mask to selection · Ready for Restore or refinement."
+          : "Subtracted object mask from selection."
+      );
+      return true;
+    } finally {
+      segmentApplyingRef.current = false;
     }
-    segmentHoverPendingRef.current = null;
-    segmentHoverResultRef.current = null;
-    clearSegmentDraft();
-    paintOverlay(null);
-    setStatus("ready");
-    setMessage(
-      selectionMode === "add"
-        ? "Applied object mask to selection · Ready for Restore or refinement."
-        : "Subtracted object mask from selection."
-    );
   }
 
   async function addBatchFiles(
@@ -13093,7 +13791,7 @@ export default function App() {
       applyDustPreviewMask();
     }
     if (segmentPreviewPatchRef.current) {
-      applySegmentMask();
+      await applySegmentMask();
     }
 
     const activeEngine = overrides?.engine ?? engine;
@@ -14128,6 +14826,9 @@ export default function App() {
   const buildLiveEditExportCanvas = useCallback((): HTMLCanvasElement | null => {
     const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
     if (!base) return null;
+    if (hasPendingEditAdjustments && !editShowBefore) {
+      flushPendingEditMaskFullResCommit();
+    }
     let output =
       hasPendingEditAdjustments && !editShowBefore
         ? applyCanvasAdjustments(
@@ -14214,6 +14915,20 @@ export default function App() {
     workspace === "cutout" && cutoutActive ? cutoutIsTransparent : true;
 
   const cutoutControlsDisabled = !fileName || !cutoutActive || busy;
+  const cutoutModeTabList = useTabList({
+    idPrefix: "cutout-mode",
+    tabs: CUTOUT_MODE_TABS,
+    activeId: cutoutInteractionMode,
+    onSelect: setCutoutInteractionMode,
+    disabled: cutoutControlsDisabled
+  });
+  const cutoutCanvasTabList = useTabList({
+    idPrefix: "cutout-canvas",
+    tabs: CUTOUT_CANVAS_CATEGORY_TABS,
+    activeId: cutoutCanvasCategory,
+    onSelect: setCutoutCanvasCategory,
+    disabled: cutoutControlsDisabled
+  });
 
   const anyBusy = busy || batchRunning || prefetchingModel;
   const batchTotalBytes = batchItems.reduce((sum, i) => sum + i.fileSize, 0);
@@ -14972,12 +15687,10 @@ export default function App() {
             <div className="file-control">
               <button className="primary" onClick={() => batchFileRef.current?.click()} disabled={batchRunning}>＋ Add images</button>
               <button className="subtle" onClick={() => batchFolderRef.current?.click()} disabled={batchRunning}>Add folder</button>
-              <input
+              <HiddenFileInput
                 ref={batchFileRef}
-                type="file"
                 multiple
                 accept={SUPPORTED_RASTER_IMAGE_ACCEPT}
-                hidden
                 onChange={e => {
                   if (e.target.files && e.target.files.length > 0) {
                     void addBatchFiles(e.target.files);
@@ -14985,12 +15698,10 @@ export default function App() {
                   e.target.value = "";
                 }}
               />
-              <input
+              <HiddenFileInput
                 ref={batchFolderRef}
-                type="file"
                 multiple
                 webkitdirectory=""
-                hidden
                 onChange={e => {
                   if (e.target.files && e.target.files.length > 0) {
                     void addBatchFiles(e.target.files, 0, {
@@ -15023,12 +15734,10 @@ export default function App() {
               >
                 ＋ Add images
               </button>
-              <input
+              <HiddenFileInput
                 ref={collageFileRef}
-                type="file"
                 multiple
                 accept="image/png,image/jpeg,image/webp,image/bmp"
-                hidden
                 onChange={e => {
                   if (e.target.files && e.target.files.length > 0) {
                     void addCollageFiles(e.target.files);
@@ -15104,21 +15813,17 @@ export default function App() {
                     : "Projects"}
                 </span>
               </button>
-              <input
+              <HiddenFileInput
                 ref={fileRef}
-                type="file"
                 accept={`${SUPPORTED_RASTER_IMAGE_ACCEPT},.kroma`}
-                hidden
                 onChange={e => {
                   openImage(e.target.files?.[0]);
                   e.target.value = "";
                 }}
               />
-              <input
+              <HiddenFileInput
                 ref={kromaFileRef}
-                type="file"
                 accept=".kroma"
-                hidden
                 onChange={e => {
                   void importKromaArchive(e.target.files?.[0]);
                   e.target.value = "";
@@ -15229,6 +15934,7 @@ export default function App() {
                       : null
                   }
                   open={snapshotsOpen}
+                  fallbackTriggerRef={mobileToolbarTriggerRef}
                   onOpenChange={setSnapshotsOpen}
                   onCreateSnapshot={handleCreateSnapshot}
                   onRenameSnapshot={handleRenameSnapshot}
@@ -15965,8 +16671,14 @@ export default function App() {
                       if (tool === "object" && segmentPointsRef.current.length === 0) {
                         segmentHoverPendingRef.current = null;
                         segmentHoverResultRef.current = null;
-                        segmentPreviewPatchRef.current = null;
-                        setSegmentPreviewPatch(null);
+                        segmentHoverPreviewRef.current = null;
+                        segmentHoverLastPtRef.current = null;
+                        segmentPreviewCanvasCacheRef.current = null;
+                        if (segmentPreviewPatchRef.current) {
+                          segmentPreviewPatchRef.current = null;
+                          setSegmentPreviewPatch(null);
+                        }
+                        paintOverlay(null);
                       }
                     }}
                   />
@@ -16292,7 +17004,7 @@ export default function App() {
                     <button
                       type="button"
                       className="segment-pill-btn"
-                      onClick={applySegmentMask}
+                      onClick={() => void applySegmentMask()}
                       disabled={busy || !segmentPreviewPatch}
                       title="Keep this object in the repair mask so you can select more areas"
                     >
@@ -16337,6 +17049,7 @@ export default function App() {
                     <button
                       type="button"
                       className={compareLayout === "slider" ? "active" : ""}
+                      aria-pressed={compareLayout === "slider"}
                       onClick={() => setCompareLayout("slider")}
                     >
                       Split
@@ -16344,6 +17057,7 @@ export default function App() {
                     <button
                       type="button"
                       className={compareLayout === "side" ? "active" : ""}
+                      aria-pressed={compareLayout === "side"}
                       onClick={() => setCompareLayout("side")}
                     >
                       Side by side
@@ -16473,7 +17187,7 @@ export default function App() {
                           aria-label={meta.fullName}
                           aria-pressed={tool === meta.id}
                           onClick={() => {
-                            if (meta.id !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
+                            if (meta.id !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current || segmentHoverPreviewRef.current)) {
                               clearSegmentDraft();
                             }
                             if (meta.id !== "dustScratch" && (dustPreMaskRef.current || dustPreviewPatchRef.current)) {
@@ -17185,11 +17899,9 @@ export default function App() {
                       <button className="subtle small-btn" onClick={selectAllMask} disabled={!fileName || busy || showResult}>Select all</button>
                       <button className="subtle small-btn" onClick={saveMaskPng} disabled={!fileName || !hasMask || busy}>Save PNG</button>
                       <button className="subtle small-btn" onClick={() => maskFileRef.current?.click()} disabled={!fileName || busy || showResult}>Load PNG</button>
-                      <input
+                      <HiddenFileInput
                         ref={maskFileRef}
-                        type="file"
                         accept="image/png,image/webp"
-                        hidden
                         onChange={e => {
                           loadMaskPng(e.target.files?.[0]);
                           e.target.value = "";
@@ -17871,11 +18583,9 @@ export default function App() {
                       )}
 
                       <div className="preset-transfer-row">
-                        <input
+                        <HiddenFileInput
                           ref={presetBundleInputRef}
-                          type="file"
                           accept=".json,application/json"
-                          className="sr-only"
                           aria-label="Import color preset JSON bundle"
                           onChange={e => {
                             const file = e.target.files?.[0];
@@ -18239,11 +18949,9 @@ export default function App() {
                               }
                             }}
                           >
-                            <input
+                            <HiddenFileInput
                               ref={lutFileInputRef}
-                              type="file"
                               accept=".cube"
-                              className="sr-only"
                               aria-label="Import .cube 3D LUT file"
                               onChange={e => {
                                 const file = e.target.files?.[0];
@@ -18253,11 +18961,9 @@ export default function App() {
                                 }
                               }}
                             />
-                            <input
+                            <HiddenFileInput
                               ref={lutReattachInputRef}
-                              type="file"
                               accept=".cube"
-                              className="sr-only"
                               aria-label="Re-attach missing .cube 3D LUT file"
                               onChange={e => {
                                 const file = e.target.files?.[0];
@@ -18466,12 +19172,10 @@ export default function App() {
                     const selectedOverlay = overlayItems.find(i => i.id === overlaySelectedId) ?? null;
                     return (
                       <div className="accordion-body">
-                        <input
+                        <HiddenFileInput
                           ref={overlayFileInputRef}
-                          type="file"
                           multiple
                           accept="image/png,image/jpeg,image/webp"
-                          className="sr-only"
                           aria-label="Import foreground overlay image"
                           onChange={e => {
                             if (e.target.files && e.target.files.length > 0) {
@@ -18507,14 +19211,47 @@ export default function App() {
                               const thumb = overlayAssetsRef.current.get(item.id)?.thumbUrl;
                               const isSelected = item.id === overlaySelectedId;
                               return (
-                                <div
+                                <AccessibleSelectableRow
                                   key={item.id}
-                                  role="listitem"
-                                  className={`overlay-layer-row${isSelected ? " active" : ""}`}
-                                  onClick={() => {
-                                    overlaySelectedIdRef.current = item.id;
-                                    setOverlaySelectedId(item.id);
-                                  }}
+                                  selected={isSelected}
+                                  onSelect={() => selectOverlayItem(item)}
+                                  selectTitle={`Select overlay ${item.name}`}
+                                  className="overlay-layer-row"
+                                  selectButtonClassName="overlay-layer-select"
+                                  actionsClassName="overlay-layer-actions"
+                                  actions={
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="subtle icon-btn"
+                                        title="Bring forward"
+                                        aria-label={`Bring ${item.name} forward`}
+                                        disabled={actualIdx >= overlayItems.length - 1}
+                                        onClick={() => moveOverlayZOrder(item.id, "up")}
+                                      >
+                                        ↑
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="subtle icon-btn"
+                                        title="Send backward"
+                                        aria-label={`Send ${item.name} backward`}
+                                        disabled={actualIdx <= 0}
+                                        onClick={() => moveOverlayZOrder(item.id, "down")}
+                                      >
+                                        ↓
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="subtle icon-btn"
+                                        title={`Remove ${item.name}`}
+                                        aria-label={`Remove ${item.name}`}
+                                        onClick={() => removeOverlayItem(item.id)}
+                                      >
+                                        ×
+                                      </button>
+                                    </>
+                                  }
                                 >
                                   {thumb && (
                                     <img src={thumb} alt="" className="overlay-layer-thumb" aria-hidden="true" />
@@ -18522,47 +19259,7 @@ export default function App() {
                                   <span className="overlay-layer-name" title={item.name}>
                                     {item.name}
                                   </span>
-                                  <div className="overlay-layer-actions">
-                                    <button
-                                      type="button"
-                                      className="subtle icon-btn"
-                                      title="Bring forward"
-                                      aria-label={`Bring ${item.name} forward`}
-                                      disabled={actualIdx >= overlayItems.length - 1}
-                                      onClick={e => {
-                                        e.stopPropagation();
-                                        moveOverlayZOrder(item.id, "up");
-                                      }}
-                                    >
-                                      ↑
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="subtle icon-btn"
-                                      title="Send backward"
-                                      aria-label={`Send ${item.name} backward`}
-                                      disabled={actualIdx <= 0}
-                                      onClick={e => {
-                                        e.stopPropagation();
-                                        moveOverlayZOrder(item.id, "down");
-                                      }}
-                                    >
-                                      ↓
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="subtle icon-btn"
-                                      title={`Remove ${item.name}`}
-                                      aria-label={`Remove ${item.name}`}
-                                      onClick={e => {
-                                        e.stopPropagation();
-                                        removeOverlayItem(item.id);
-                                      }}
-                                    >
-                                      ×
-                                    </button>
-                                  </div>
-                                </div>
+                                </AccessibleSelectableRow>
                               );
                             })}
                           </div>
@@ -18572,70 +19269,174 @@ export default function App() {
                           </p>
                         )}
 
-                        {selectedOverlay && (
-                          <>
-                            <div className="adj-sliders-col">
-                              <label className="slider-field">
-                                <span>Opacity <b>{Math.round(selectedOverlay.opacity)}%</b></span>
-                                <input
-                                  type="range"
-                                  min={0}
-                                  max={100}
-                                  value={Math.round(selectedOverlay.opacity)}
-                                  onChange={e => updateSelectedOverlay({ opacity: Number(e.target.value) }, false)}
-                                  onPointerUp={commitPendingOverlaySlider}
-                                  onPointerCancel={commitPendingOverlaySlider}
-                                  onKeyUp={commitPendingOverlaySlider}
-                                  onBlur={commitPendingOverlaySlider}
-                                />
-                              </label>
-                              <label className="slider-field">
-                                <span>Rotation <b>{Math.round(selectedOverlay.rotationDeg)}°</b></span>
-                                <input
-                                  type="range"
-                                  min={-180}
-                                  max={180}
-                                  value={Math.round(selectedOverlay.rotationDeg)}
-                                  onChange={e => updateSelectedOverlay({ rotationDeg: Number(e.target.value) }, false)}
-                                  onPointerUp={commitPendingOverlaySlider}
-                                  onPointerCancel={commitPendingOverlaySlider}
-                                  onKeyUp={commitPendingOverlaySlider}
-                                  onBlur={commitPendingOverlaySlider}
-                                />
-                              </label>
-                            </div>
+                        {selectedOverlay && (() => {
+                          const { width: canvasW, height: canvasH } = getOverlayCanvasDimensions();
+                          const bounds = getOverlayBounds(selectedOverlay, canvasW, canvasH);
+                          const scalePct = getOverlayScalePercent(selectedOverlay);
+                          const scaleRange = getOverlayScaleRange(selectedOverlay, canvasW, canvasH);
+                          const clampedScale = Math.max(scaleRange.min, Math.min(scaleRange.max, scalePct));
+                          return (
+                            <>
+                              <div className="adj-sliders-col">
+                                <label className="slider-field">
+                                  <span>Position X <b>{Math.round(selectedOverlay.x)} px</b></span>
+                                  <input
+                                    type="range"
+                                    min={bounds.minX}
+                                    max={bounds.maxX}
+                                    value={Math.round(selectedOverlay.x)}
+                                    onChange={e => {
+                                      const nextX = Number(e.target.value);
+                                      transformSelectedOverlay(
+                                        (item, cw, ch) => setOverlayPosition(item, nextX, item.y, cw, ch),
+                                        updated => `Moved ${updated.name} to X ${Math.round(updated.x)} px, Y ${Math.round(updated.y)} px.`,
+                                        false
+                                      );
+                                    }}
+                                    onPointerUp={commitPendingOverlaySlider}
+                                    onPointerCancel={commitPendingOverlaySlider}
+                                    onKeyUp={commitPendingOverlaySlider}
+                                    onBlur={commitPendingOverlaySlider}
+                                  />
+                                </label>
+                                <label className="slider-field">
+                                  <span>Position Y <b>{Math.round(selectedOverlay.y)} px</b></span>
+                                  <input
+                                    type="range"
+                                    min={bounds.minY}
+                                    max={bounds.maxY}
+                                    value={Math.round(selectedOverlay.y)}
+                                    onChange={e => {
+                                      const nextY = Number(e.target.value);
+                                      transformSelectedOverlay(
+                                        (item, cw, ch) => setOverlayPosition(item, item.x, nextY, cw, ch),
+                                        updated => `Moved ${updated.name} to X ${Math.round(updated.x)} px, Y ${Math.round(updated.y)} px.`,
+                                        false
+                                      );
+                                    }}
+                                    onPointerUp={commitPendingOverlaySlider}
+                                    onPointerCancel={commitPendingOverlaySlider}
+                                    onKeyUp={commitPendingOverlaySlider}
+                                    onBlur={commitPendingOverlaySlider}
+                                  />
+                                </label>
+                                <label className="slider-field">
+                                  <span>Scale <b>{scalePct}%</b></span>
+                                  <input
+                                    type="range"
+                                    min={scaleRange.min}
+                                    max={scaleRange.max}
+                                    value={clampedScale}
+                                    onChange={e => {
+                                      const nextScale = Number(e.target.value);
+                                      transformSelectedOverlay(
+                                        (item, cw, ch) => scaleOverlayItem(item, nextScale, cw, ch),
+                                        updated => `Scaled ${updated.name} to ${getOverlayScalePercent(updated)}%.`,
+                                        false
+                                      );
+                                    }}
+                                    onPointerUp={commitPendingOverlaySlider}
+                                    onPointerCancel={commitPendingOverlaySlider}
+                                    onKeyUp={commitPendingOverlaySlider}
+                                    onBlur={commitPendingOverlaySlider}
+                                  />
+                                </label>
+                              </div>
 
-                            <div className="row-inputs overlay-blend-row">
-                              <label className="engine-select overlay-blend-field">
-                                Blend mode
-                                <select
-                                  value={selectedOverlay.blendMode}
-                                  onChange={e => updateSelectedOverlay({ blendMode: e.target.value as OverlayBlendMode })}
+                              <div className="row-inputs overlay-quick-actions">
+                                <button
+                                  type="button"
+                                  className="subtle small-btn"
+                                  onClick={() =>
+                                    transformSelectedOverlay(
+                                      (item, cw, ch) => centerOverlayItem(item, cw, ch),
+                                      updated => `Centered ${updated.name} at X ${Math.round(updated.x)} px, Y ${Math.round(updated.y)} px.`
+                                    )
+                                  }
                                 >
-                                  {OVERLAY_BLEND_MODES.map(m => (
-                                    <option key={m.id} value={m.id}>{m.label}</option>
-                                  ))}
-                                </select>
-                              </label>
-                              <button
-                                type="button"
-                                className={`subtle small-btn${selectedOverlay.flipH ? " active" : ""}`}
-                                aria-pressed={selectedOverlay.flipH}
-                                onClick={() => updateSelectedOverlay({ flipH: !selectedOverlay.flipH })}
-                              >
-                                Flip H
-                              </button>
-                              <button
-                                type="button"
-                                className={`subtle small-btn${selectedOverlay.flipV ? " active" : ""}`}
-                                aria-pressed={selectedOverlay.flipV}
-                                onClick={() => updateSelectedOverlay({ flipV: !selectedOverlay.flipV })}
-                              >
-                                Flip V
-                              </button>
-                            </div>
-                          </>
-                        )}
+                                  Center
+                                </button>
+                                <button
+                                  type="button"
+                                  className="subtle small-btn"
+                                  onClick={() =>
+                                    transformSelectedOverlay(
+                                      (item, cw, ch) => resetOverlaySize(item, cw, ch),
+                                      updated => `Reset ${updated.name} size to ${getOverlayScalePercent(updated)}%.`
+                                    )
+                                  }
+                                >
+                                  Reset Size
+                                </button>
+                              </div>
+
+                              <div className="adj-sliders-col">
+                                <label className="slider-field">
+                                  <span>Opacity <b>{Math.round(selectedOverlay.opacity)}%</b></span>
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={100}
+                                    value={Math.round(selectedOverlay.opacity)}
+                                    onChange={e => updateSelectedOverlay({ opacity: Number(e.target.value) }, false)}
+                                    onPointerUp={commitPendingOverlaySlider}
+                                    onPointerCancel={commitPendingOverlaySlider}
+                                    onKeyUp={commitPendingOverlaySlider}
+                                    onBlur={commitPendingOverlaySlider}
+                                  />
+                                </label>
+                                <label className="slider-field">
+                                  <span>Rotation <b>{Math.round(selectedOverlay.rotationDeg)}°</b></span>
+                                  <input
+                                    type="range"
+                                    min={-180}
+                                    max={180}
+                                    value={Math.round(selectedOverlay.rotationDeg)}
+                                    onChange={e => updateSelectedOverlay({ rotationDeg: Number(e.target.value) }, false)}
+                                    onPointerUp={commitPendingOverlaySlider}
+                                    onPointerCancel={commitPendingOverlaySlider}
+                                    onKeyUp={commitPendingOverlaySlider}
+                                    onBlur={commitPendingOverlaySlider}
+                                  />
+                                </label>
+                              </div>
+
+                              <div className="row-inputs overlay-blend-row">
+                                <label className="engine-select overlay-blend-field">
+                                  Blend mode
+                                  <select
+                                    value={selectedOverlay.blendMode}
+                                    onChange={e => updateSelectedOverlay({ blendMode: e.target.value as OverlayBlendMode })}
+                                  >
+                                    {OVERLAY_BLEND_MODES.map(m => (
+                                      <option key={m.id} value={m.id}>{m.label}</option>
+                                    ))}
+                                  </select>
+                                </label>
+                                <button
+                                  type="button"
+                                  className={`subtle small-btn${selectedOverlay.flipH ? " active" : ""}`}
+                                  aria-pressed={selectedOverlay.flipH}
+                                  onClick={() => updateSelectedOverlay({ flipH: !selectedOverlay.flipH })}
+                                >
+                                  Flip H
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`subtle small-btn${selectedOverlay.flipV ? " active" : ""}`}
+                                  aria-pressed={selectedOverlay.flipV}
+                                  onClick={() => updateSelectedOverlay({ flipV: !selectedOverlay.flipV })}
+                                >
+                                  Flip V
+                                </button>
+                              </div>
+                            </>
+                          );
+                        })()}
+
+                        <div role="status" aria-live="polite" aria-atomic="true">
+                          <SrOnly>{overlayAnnouncement}</SrOnly>
+                        </div>
 
                         <div className="row-inputs">
                           <button
@@ -19705,7 +20506,7 @@ export default function App() {
                     </p>
                     <ul className="cutout-prerun-list">
                       <li><strong>Backdrop</strong> — Transparent, solid, gradient, image, or blur</li>
-                      <li><strong>Drop Shadow</strong> — Blur, opacity, and X/Y offset</li>
+                      <li><strong>Drop Shadow</strong> — Soft, Hard, Floating &amp; Drop presets with custom tint</li>
                       <li><strong>Edge Refinement</strong> — Edge feather and alpha threshold</li>
                       <li><strong>Touch-up Brush</strong> — Paint to keep or remove details</li>
                       <li><strong>Use as Mask</strong> — Send subject or background to Edit, Restore, or Enhance</li>
@@ -19718,30 +20519,28 @@ export default function App() {
                   <>
                 <div
                   className="cutout-mode-toggle"
-                  role="tablist"
+                  {...cutoutModeTabList.tabListProps}
                   aria-label="Cutout canvas interaction mode"
                 >
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={cutoutInteractionMode === "transform"}
+                    {...cutoutModeTabList.getTabProps("transform")}
                     className={`cutout-mode-btn ${cutoutInteractionMode === "transform" ? "active" : ""}`}
-                    onClick={() => setCutoutInteractionMode("transform")}
-                    disabled={cutoutControlsDisabled}
                   >
                     Transform
                   </button>
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={cutoutInteractionMode === "brush"}
+                    {...cutoutModeTabList.getTabProps("brush")}
                     className={`cutout-mode-btn ${cutoutInteractionMode === "brush" ? "active" : ""}`}
-                    onClick={() => setCutoutInteractionMode("brush")}
-                    disabled={cutoutControlsDisabled}
                   >
                     Touch-up Brush
                   </button>
                 </div>
+                <div
+                  className="cutout-mode-panel-wrap"
+                  {...cutoutModeTabList.getPanelProps(cutoutInteractionMode)}
+                >
                 <div
                   className="insp-section"
                   aria-disabled={cutoutControlsDisabled || undefined}
@@ -19749,25 +20548,15 @@ export default function App() {
                   <div className="insp-title">Canvas Size</div>
                   <div
                     className="cutout-canvas-tabs"
-                    role="tablist"
+                    {...cutoutCanvasTabList.tabListProps}
                     aria-label="Canvas size preset category"
                   >
-                    {(
-                      [
-                        { id: "marketplace", label: "Marketplace" },
-                        { id: "social", label: "Social" },
-                        { id: "standard", label: "Standard" },
-                        { id: "custom", label: "Custom" }
-                      ] as const
-                    ).map(tab => (
+                    {CUTOUT_CANVAS_CATEGORY_TABS.map(tab => (
                       <button
                         key={tab.id}
                         type="button"
-                        role="tab"
-                        aria-selected={cutoutCanvasCategory === tab.id}
+                        {...cutoutCanvasTabList.getTabProps(tab.id)}
                         className={`cutout-canvas-tab ${cutoutCanvasCategory === tab.id ? "active" : ""}`}
-                        onClick={() => setCutoutCanvasCategory(tab.id)}
-                        disabled={cutoutControlsDisabled}
                       >
                         {tab.label}
                       </button>
@@ -19787,7 +20576,10 @@ export default function App() {
                     return (
                       <>
                         {cutoutCanvasCategory !== "custom" && (
-                          <div className="cutout-canvas-grid" role="group" aria-label="Canvas size presets">
+                          <div
+                            className="cutout-canvas-grid"
+                            {...cutoutCanvasTabList.getPanelProps(cutoutCanvasCategory)}
+                          >
                             <button
                               type="button"
                               className={`cutout-canvas-preset ${cutoutActive && cutoutCanvasPresetId === "original" ? "active" : ""}`}
@@ -19843,7 +20635,10 @@ export default function App() {
                           </div>
                         )}
                         {cutoutCanvasCategory === "custom" && (
-                          <div className="cutout-canvas-grid" role="group" aria-label="Custom canvas quick reset">
+                          <div
+                            className="cutout-canvas-grid"
+                            {...cutoutCanvasTabList.getPanelProps("custom")}
+                          >
                             <button
                               type="button"
                               className={`cutout-canvas-preset ${cutoutActive && cutoutCanvasPresetId === "original" ? "active" : ""}`}
@@ -20068,11 +20863,9 @@ export default function App() {
 
                   {cutoutBackdrop === "image" && (
                     <div className="cutout-mode-panel">
-                      <input
+                      <HiddenFileInput
                         ref={cutoutBgFileRef}
-                        type="file"
                         accept={SUPPORTED_RASTER_IMAGE_ACCEPT}
-                        hidden
                         disabled={cutoutControlsDisabled}
                         onChange={e => {
                           handleUploadCutoutBg(e.target.files?.[0]);
@@ -20414,56 +21207,159 @@ export default function App() {
                   </div>
                   {cutoutShadowEnabled && (
                     <div className="cutout-mode-panel">
-                      <label className="slider-field">
-                        <span>Blur <b>{cutoutShadowBlur}px</b></span>
-                        <input
-                          type="range"
-                          aria-label="Drop shadow blur"
-                          min={0}
-                          max={48}
-                          value={cutoutShadowBlur}
-                          onChange={e => setCutoutShadowBlur(Number(e.target.value))}
-                          disabled={cutoutControlsDisabled}
-                        />
-                      </label>
-                      <label className="slider-field">
-                        <span>Opacity <b>{cutoutShadowOpacity}%</b></span>
-                        <input
-                          type="range"
-                          aria-label="Drop shadow opacity"
-                          min={0}
-                          max={100}
-                          value={cutoutShadowOpacity}
-                          onChange={e => setCutoutShadowOpacity(Number(e.target.value))}
-                          disabled={cutoutControlsDisabled}
-                        />
-                      </label>
-                      <div className="cutout-offset-grid">
-                        <label className="slider-field">
-                          <span>Offset X <b>{cutoutShadowOffsetX}px</b></span>
-                          <input
-                            type="range"
-                            aria-label="Drop shadow Offset X"
-                            min={-48}
-                            max={48}
-                            value={cutoutShadowOffsetX}
-                            onChange={e => setCutoutShadowOffsetX(Number(e.target.value))}
+                      <div className="cutout-shadow-styles" role="group" aria-label="Shadow style preset">
+                        {(["soft", "hard", "floating", "drop"] as CutoutDropShadowStyle[]).map(styleId => (
+                          <button
+                            key={styleId}
+                            type="button"
+                            className={`cutout-shadow-style-btn ${cutoutShadowStyle === styleId ? "active" : ""}`}
+                            aria-pressed={cutoutShadowStyle === styleId}
+                            onClick={() => applyCutoutShadowPreset(styleId)}
                             disabled={cutoutControlsDisabled}
-                          />
-                        </label>
-                        <label className="slider-field">
-                          <span>Offset Y <b>{cutoutShadowOffsetY}px</b></span>
-                          <input
-                            type="range"
-                            aria-label="Drop shadow Offset Y"
-                            min={-48}
-                            max={48}
-                            value={cutoutShadowOffsetY}
-                            onChange={e => setCutoutShadowOffsetY(Number(e.target.value))}
-                            disabled={cutoutControlsDisabled}
-                          />
-                        </label>
+                          >
+                            {CUTOUT_SHADOW_PRESETS[styleId].label}
+                          </button>
+                        ))}
                       </div>
+
+                      <div className="cutout-shadow-color-row">
+                        <span className="cutout-shadow-color-label">Tint</span>
+                        <div className="cutout-shadow-swatches" role="group" aria-label="Shadow color presets">
+                          {CUTOUT_SHADOW_COLOR_SWATCHES.map(swatch => {
+                            const isSelected = cutoutShadowColor.toLowerCase() === swatch.hex.toLowerCase();
+                            return (
+                              <button
+                                key={swatch.hex}
+                                type="button"
+                                className={`cutout-shadow-swatch ${isSelected ? "active" : ""}`}
+                                style={{ backgroundColor: swatch.hex }}
+                                title={`${swatch.label} (${swatch.hex})`}
+                                aria-label={`Shadow color ${swatch.label}`}
+                                aria-pressed={isSelected}
+                                onClick={() => setCutoutShadowColor(swatch.hex)}
+                                disabled={cutoutControlsDisabled}
+                              />
+                            );
+                          })}
+                          <label className="cutout-shadow-color-picker" title={`Custom shadow color (${cutoutShadowColor.toUpperCase()})`}>
+                            <input
+                              type="color"
+                              aria-label="Custom shadow color"
+                              value={cutoutShadowColor}
+                              onChange={e => setCutoutShadowColor(e.target.value)}
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </label>
+                        </div>
+                      </div>
+
+                      {cutoutShadowStyle === "drop" ? (
+                        <>
+                          <label className="slider-field">
+                            <span>Blur <b>{cutoutShadowBlur}px</b></span>
+                            <input
+                              type="range"
+                              aria-label="Drop shadow blur"
+                              min={0}
+                              max={48}
+                              value={cutoutShadowBlur}
+                              onChange={e => setCutoutShadowBlur(Number(e.target.value))}
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </label>
+                          <label className="slider-field">
+                            <span>Opacity <b>{cutoutShadowOpacity}%</b></span>
+                            <input
+                              type="range"
+                              aria-label="Drop shadow opacity"
+                              min={0}
+                              max={100}
+                              value={cutoutShadowOpacity}
+                              onChange={e => setCutoutShadowOpacity(Number(e.target.value))}
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </label>
+                          <div className="cutout-offset-grid">
+                            <label className="slider-field">
+                              <span>Offset X <b>{cutoutShadowOffsetX}px</b></span>
+                              <input
+                                type="range"
+                                aria-label="Drop shadow Offset X"
+                                min={-48}
+                                max={48}
+                                value={cutoutShadowOffsetX}
+                                onChange={e => setCutoutShadowOffsetX(Number(e.target.value))}
+                                disabled={cutoutControlsDisabled}
+                              />
+                            </label>
+                            <label className="slider-field">
+                              <span>Offset Y <b>{cutoutShadowOffsetY}px</b></span>
+                              <input
+                                type="range"
+                                aria-label="Drop shadow Offset Y"
+                                min={-48}
+                                max={48}
+                                value={cutoutShadowOffsetY}
+                                onChange={e => setCutoutShadowOffsetY(Number(e.target.value))}
+                                disabled={cutoutControlsDisabled}
+                              />
+                            </label>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <label className="slider-field">
+                            <span>Opacity <b>{cutoutShadowOpacity}%</b></span>
+                            <input
+                              type="range"
+                              aria-label="Drop shadow opacity"
+                              min={0}
+                              max={100}
+                              value={cutoutShadowOpacity}
+                              onChange={e => setCutoutShadowOpacity(Number(e.target.value))}
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </label>
+                          {cutoutShadowStyle === "floating" && (
+                            <label className="slider-field">
+                              <span>Elevation <b>{cutoutShadowElevation}px</b></span>
+                              <input
+                                type="range"
+                                aria-label="Floor shadow elevation"
+                                min={4}
+                                max={80}
+                                value={cutoutShadowElevation}
+                                onChange={e => setCutoutShadowElevation(Number(e.target.value))}
+                                disabled={cutoutControlsDisabled}
+                              />
+                            </label>
+                          )}
+                          <label className="slider-field">
+                            <span>Blur <b>{cutoutShadowBlur}px</b></span>
+                            <input
+                              type="range"
+                              aria-label="Drop shadow blur"
+                              min={0}
+                              max={48}
+                              value={cutoutShadowBlur}
+                              onChange={e => setCutoutShadowBlur(Number(e.target.value))}
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </label>
+                          <label className="slider-field">
+                            <span>Spread <b>{cutoutShadowSpread > 0 ? `+${cutoutShadowSpread}` : cutoutShadowSpread}px</b></span>
+                            <input
+                              type="range"
+                              aria-label="Floor shadow spread"
+                              min={cutoutShadowStyle === "floating" ? -32 : -24}
+                              max={cutoutShadowStyle === "floating" ? 32 : 48}
+                              value={cutoutShadowSpread}
+                              onChange={e => setCutoutShadowSpread(Number(e.target.value))}
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </label>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -20635,6 +21531,7 @@ export default function App() {
                       Background mask
                     </button>
                   </div>
+                </div>
                 </div>
                   </>
                 )}
