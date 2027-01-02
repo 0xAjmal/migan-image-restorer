@@ -75,10 +75,19 @@ export interface SnapshotsPopoverProps {
   defaultCheckpointName: string;
   activeCompareBeforeId: string | null;
   activeCompareAfterId: string | null;
+  hasUncommittedPreview?: boolean;
+  uncommittedPreviewLabel?: string;
+  canApplyBeforeSave?: boolean;
+  defaultCreating?: boolean;
   open: boolean;
   fallbackTriggerRef?: RefObject<HTMLElement | null>;
   onOpenChange: (open: boolean) => void;
-  onCreateSnapshot: (options: { name: string; pinned: boolean; note?: string }) => Promise<void> | void;
+  onCreateSnapshot: (options: {
+    name: string;
+    pinned: boolean;
+    note?: string;
+    applyLiveEditsFirst?: boolean;
+  }) => Promise<void> | void;
   onRenameSnapshot: (id: string, name: string) => void;
   onTogglePinSnapshot: (id: string) => void;
   onCompareSnapshot: (id: string) => void;
@@ -95,6 +104,10 @@ export function SnapshotsPopover({
   defaultCheckpointName,
   activeCompareBeforeId,
   activeCompareAfterId,
+  hasUncommittedPreview = false,
+  uncommittedPreviewLabel,
+  canApplyBeforeSave = false,
+  defaultCreating = false,
   open,
   fallbackTriggerRef,
   onOpenChange,
@@ -105,7 +118,7 @@ export function SnapshotsPopover({
   onRestoreSnapshot,
   onDeleteSnapshot
 }: SnapshotsPopoverProps) {
-  const [creating, setCreating] = useState(false);
+  const [creating, setCreating] = useState(defaultCreating);
   const [draftName, setDraftName] = useState("");
   const [draftNote, setDraftNote] = useState("");
   const [draftPinned, setDraftPinned] = useState(true);
@@ -229,21 +242,35 @@ export function SnapshotsPopover({
     setCreating(true);
   }, [defaultCheckpointName, snapshots.length]);
 
-  const submitCreate = useCallback(async () => {
-    if (saving || atCap || !hasDocument) return;
-    const name = draftName.trim() || defaultCheckpointName || `Checkpoint ${snapshots.length + 1}`;
-    const note = draftNote.trim() || undefined;
-    setSaving(true);
-    try {
-      await onCreateSnapshot({ name, pinned: draftPinned, note });
-      setCreating(false);
-      setDraftName("");
-      setDraftNote("");
-      restoreFocusToSaveButton();
-    } finally {
-      setSaving(false);
-    }
-  }, [saving, atCap, hasDocument, draftName, draftNote, draftPinned, defaultCheckpointName, snapshots.length, onCreateSnapshot, restoreFocusToSaveButton]);
+  const submitCreate = useCallback(
+    async (applyLiveEditsFirst = false) => {
+      if (saving || atCap || !hasDocument) return;
+      const name = draftName.trim() || defaultCheckpointName || `Checkpoint ${snapshots.length + 1}`;
+      const note = draftNote.trim() || undefined;
+      setSaving(true);
+      try {
+        await onCreateSnapshot({ name, pinned: draftPinned, note, applyLiveEditsFirst });
+        setCreating(false);
+        setDraftName("");
+        setDraftNote("");
+        restoreFocusToSaveButton();
+      } finally {
+        setSaving(false);
+      }
+    },
+    [
+      saving,
+      atCap,
+      hasDocument,
+      draftName,
+      draftNote,
+      draftPinned,
+      defaultCheckpointName,
+      snapshots.length,
+      onCreateSnapshot,
+      restoreFocusToSaveButton
+    ]
+  );
 
   const commitRename = useCallback(
     (id: string, restoreFocus = true) => {
@@ -335,7 +362,7 @@ export function SnapshotsPopover({
               className="snapshots-create-form"
               onSubmit={e => {
                 e.preventDefault();
-                void submitCreate();
+                void submitCreate(hasUncommittedPreview && canApplyBeforeSave);
               }}
             >
               <label className="snapshots-field-label" htmlFor="snapshot-name-input">
@@ -360,6 +387,15 @@ export function SnapshotsPopover({
                 value={draftNote}
                 onChange={e => setDraftNote(e.target.value)}
               />
+              {hasUncommittedPreview && (
+                <div className="snapshots-preview-notice" role="status">
+                  <p className="snapshots-preview-notice-text">
+                    Checkpoints save the committed canvas. Uncommitted live edits
+                    {uncommittedPreviewLabel ? ` (${uncommittedPreviewLabel})` : ""} are excluded
+                    unless applied first.
+                  </p>
+                </div>
+              )}
               <div className="snapshots-create-foot">
                 <label className="snapshots-pin-check">
                   <input
@@ -378,13 +414,35 @@ export function SnapshotsPopover({
                   >
                     Cancel
                   </button>
-                  <button
-                    type="submit"
-                    className="primary small-btn"
-                    disabled={saving || !hasDocument}
-                  >
-                    {saving ? "Saving…" : "Save"}
-                  </button>
+                  {hasUncommittedPreview && canApplyBeforeSave ? (
+                    <>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        disabled={saving || !hasDocument}
+                        onClick={() => {
+                          void submitCreate(false);
+                        }}
+                      >
+                        {saving ? "Saving…" : "Save base"}
+                      </button>
+                      <button
+                        type="submit"
+                        className="primary small-btn"
+                        disabled={saving || !hasDocument}
+                      >
+                        {saving ? "Saving…" : "Apply & save"}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="submit"
+                      className="primary small-btn"
+                      disabled={saving || !hasDocument}
+                    >
+                      {saving ? "Saving…" : "Save"}
+                    </button>
+                  )}
                 </div>
               </div>
             </form>

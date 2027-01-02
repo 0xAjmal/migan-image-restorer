@@ -26,6 +26,7 @@ function getOperationLabel(operation: InferenceErrorState["operation"]): string 
   if (operation === "cutout") return "Cutout";
   if (operation === "segment") return "Object selection";
   if (operation === "face_detect") return "Face detection";
+  if (operation === "generate") return "Generate";
   return "Restore";
 }
 
@@ -39,13 +40,18 @@ function getErrorCopy(error: InferenceErrorState): { title: string; detail: stri
   const batchSuffix = error.batchItemName ? ` on ${error.batchItemName}` : "";
   const preservedCopy = error.batchItemName
     ? "Completed outputs are preserved."
+    : error.operation === "generate"
+    ? "Your prompt and settings are preserved."
     : "Your image and mask are preserved.";
 
   switch (error.code) {
     case "webgpu_oom":
       return {
         title: "Graphics memory limit reached",
-        detail: `${modelLabel} ran out of graphics memory${batchSuffix || sizeSuffix}. Switch to CPU mode or use a smaller processing size. ${preservedCopy}`
+        detail:
+          error.operation === "generate"
+            ? `${modelLabel} ran out of graphics memory. Switch to CPU mode and try again. ${preservedCopy}`
+            : `${modelLabel} ran out of graphics memory${batchSuffix || sizeSuffix}. Switch to CPU mode or use a smaller processing size. ${preservedCopy}`
       };
     case "download_timeout":
       return {
