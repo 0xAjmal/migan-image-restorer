@@ -15,10 +15,12 @@ import { decodeBlobToCanvas } from "./comparisonExport";
 import {
   decodeImageFile,
   getBatchDefaultImportOptions,
+  inspectImageForImport,
   OversizedImageError,
   renderImagePreviewUrl,
   resolveSvgTargetDimensions
 } from "./imageDecoder";
+import { MAX_SVG_INPUT_BYTES } from "./svgSanitizer";
 
 /**
  * Builds a valid Deflate-compressed 8-bit grayscale TIFF of arbitrary dimensions
@@ -230,6 +232,17 @@ describe("imageDecoder options and routing", () => {
     expect(ifds[0].width).toBe(2);
     expect(ifds[0].height).toBe(2);
     expect(Array.from(decoded)).toEqual(Array.from(rgba));
+  });
+
+  it("rejects oversized SVG files in decodeImageFile and inspectImageForImport before reading text", async () => {
+    const oversizedSvg = new File([new Uint8Array(MAX_SVG_INPUT_BYTES + 1)], "huge.svg", {
+      type: "image/svg+xml"
+    });
+    const textSpy = vi.spyOn(oversizedSvg, "text");
+
+    await expect(decodeImageFile(oversizedSvg)).rejects.toThrow(/maximum allowed size/i);
+    await expect(inspectImageForImport(oversizedSvg)).rejects.toThrow(/maximum allowed size/i);
+    expect(textSpy).not.toHaveBeenCalled();
   });
 });
 
