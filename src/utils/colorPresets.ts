@@ -256,7 +256,7 @@ export function sanitizeAdjustments(raw: unknown): AdjustmentValues {
     temperature: clampNum(obj.temperature, DEFAULT_ADJUSTMENTS.temperature, -100, 100),
     tint: clampNum(obj.tint, DEFAULT_ADJUSTMENTS.tint, -100, 100),
     grayscale: typeof obj.grayscale === "boolean" ? obj.grayscale : DEFAULT_ADJUSTMENTS.grayscale,
-    vignette: clampNum(obj.vignette, DEFAULT_ADJUSTMENTS.vignette, 0, 100),
+    vignette: clampNum(obj.vignette, DEFAULT_ADJUSTMENTS.vignette, -100, 100),
     blur: clampNum(obj.blur, DEFAULT_ADJUSTMENTS.blur, 0, 20),
     pixelate: clampNum(obj.pixelate, DEFAULT_ADJUSTMENTS.pixelate, 1, 40)
   };
