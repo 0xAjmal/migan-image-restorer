@@ -407,25 +407,56 @@ export function extractAlignedFaceTensor(
   return out;
 }
 
+const FEATHER_INNER_RADIUS_SQ = 0.85 * 0.85; // 0.7225
+const FEATHER_OUTER_RADIUS_SQ = 1.05 * 1.05; // 1.1025
+const INV_255 = 1 / 255;
+
+const faceFeatherLutCache = new Map<number, Float32Array>();
+let packedFaceScratch: Float32Array | null = null;
+
+function getFaceFeatherLut(cropSize: number): Float32Array {
+  let lut = faceFeatherLutCache.get(cropSize);
+  if (lut) return lut;
+  lut = new Float32Array(cropSize * cropSize);
+  for (let y = 0; y < cropSize; y++) {
+    const rowOffset = y * cropSize;
+    for (let x = 0; x < cropSize; x++) {
+      lut[rowOffset + x] = computeFaceFeatherWeight(x, y, cropSize);
+    }
+  }
+  if (faceFeatherLutCache.size >= 8) {
+    faceFeatherLutCache.clear();
+  }
+  faceFeatherLutCache.set(cropSize, lut);
+  return lut;
+}
+
 /**
  * Smooth feathered border weight in aligned [0, size-1] coordinates.
  * Returns 0 at the outer boundary and smoothly ramps to 1 inside the border margin,
  * combining edge distance and a soft super-ellipse falloff to eliminate visible seams.
  */
 export function computeFaceFeatherWeight(ux: number, uy: number, size = FACE_RESTORE_INPUT_SIZE): number {
-  const margin = size * 0.14;
-  const distEdge = Math.min(ux, uy, size - 1 - ux, size - 1 - uy);
+  const maxC = size - 1;
+  const distEdge = Math.min(ux, uy, maxC - ux, maxC - uy);
   if (distEdge <= 0) return 0;
 
-  const tEdge = clamp(distEdge / margin, 0, 1);
+  const half = maxC * 0.5;
+  const invHalf = 1 / half;
+  const nx = (ux - half) * invHalf;
+  const ny = (uy - half) * invHalf;
+  const rSq = nx * nx + ny * ny;
+  if (rSq >= FEATHER_OUTER_RADIUS_SQ) return 0;
+
+  const margin = size * 0.14;
+  const tEdge = distEdge >= margin ? 1 : distEdge / margin;
   const edgeSmooth = tEdge * tEdge * (3 - 2 * tEdge);
 
-  const half = (size - 1) * 0.5;
-  const nx = (ux - half) / half;
-  const ny = (uy - half) / half;
-  const r = Math.hypot(nx, ny);
+  if (rSq <= FEATHER_INNER_RADIUS_SQ) return edgeSmooth;
+
   // Softly fade corners beyond radius 0.85 -> 1.05
-  const tRad = clamp((1.05 - r) / 0.2, 0, 1);
+  const r = Math.sqrt(rSq);
+  const tRad = clamp((1.05 - r) * 5, 0, 1);
   const radSmooth = tRad * tRad * (3 - 2 * tRad);
 
   return edgeSmooth * radSmooth;
@@ -484,30 +515,87 @@ export function computeAlignedFaceBounds(
  * Returns `true` if any pixel inside the face's feathered inverse-warp footprint
  * intersects a masked pixel (`maskRgba[i] < 255`, where R=0 is masked and R=255 is unmasked).
  * Used to skip 512x512 CodeFormer inference for masked-out faces.
+ *
+ * When `maskRgba` is a cropped sub-rectangle of the full image, pass its top-left
+ * image coordinates via `maskOffsetX` and `maskOffsetY` (with `width` and `height`
+ * set to the sub-rectangle's dimensions).
  */
 export function doesAlignedFaceOverlapMask(
   srcToAligned: Affine2x3,
   maskRgba: Uint8ClampedArray,
   width: number,
   height: number,
-  cropSize = FACE_RESTORE_INPUT_SIZE
+  cropSize = FACE_RESTORE_INPUT_SIZE,
+  maskOffsetX = 0,
+  maskOffsetY = 0
 ): boolean {
-  const bounds = computeAlignedFaceBounds(srcToAligned, width, height, cropSize);
+  if (width <= 0 || height <= 0 || cropSize <= 1) return false;
+  const bounds = computeAlignedFaceBounds(
+    srcToAligned,
+    maskOffsetX + width,
+    maskOffsetY + height,
+    cropSize
+  );
   if (!bounds) return false;
+
+  const x0 = Math.max(maskOffsetX, bounds.x0);
+  const y0 = Math.max(maskOffsetY, bounds.y0);
+  const x1 = bounds.x1;
+  const y1 = bounds.y1;
+  if (x0 > x1 || y0 > y1) return false;
+
   const maxC = cropSize - 1;
-  const { x0, y0, x1, y1 } = bounds;
+  const half = maxC * 0.5;
+  const invHalf = 1 / half;
+  const { a, b, tx, c, d, ty } = srcToAligned;
 
   for (let y = y0; y <= y1; y++) {
-    const rowOffset = y * width;
-    for (let x = x0; x <= x1; x++) {
-      const dstIdx = (rowOffset + x) * 4;
+    const ux0 = b * y + tx;
+    const uy0 = d * y + ty;
+
+    let rowX0 = x0;
+    let rowX1 = x1;
+
+    if (a > 0) {
+      const lo = Math.floor(-ux0 / a) + 1;
+      const hi = Math.ceil((maxC - ux0) / a) - 1;
+      if (lo > rowX0) rowX0 = lo;
+      if (hi < rowX1) rowX1 = hi;
+    } else if (a < 0) {
+      const lo = Math.floor((maxC - ux0) / a) + 1;
+      const hi = Math.ceil(-ux0 / a) - 1;
+      if (lo > rowX0) rowX0 = lo;
+      if (hi < rowX1) rowX1 = hi;
+    } else if (ux0 <= 0 || ux0 >= maxC) {
+      continue;
+    }
+    if (rowX0 > rowX1) continue;
+
+    if (c > 0) {
+      const lo = Math.floor(-uy0 / c) + 1;
+      const hi = Math.ceil((maxC - uy0) / c) - 1;
+      if (lo > rowX0) rowX0 = lo;
+      if (hi < rowX1) rowX1 = hi;
+    } else if (c < 0) {
+      const lo = Math.floor((maxC - uy0) / c) + 1;
+      const hi = Math.ceil(-uy0 / c) - 1;
+      if (lo > rowX0) rowX0 = lo;
+      if (hi < rowX1) rowX1 = hi;
+    } else if (uy0 <= 0 || uy0 >= maxC) {
+      continue;
+    }
+    if (rowX0 > rowX1) continue;
+
+    let dstIdx = ((y - maskOffsetY) * width + (rowX0 - maskOffsetX)) * 4;
+    for (let x = rowX0; x <= rowX1; x++, dstIdx += 4) {
       if (maskRgba[dstIdx] >= 255) continue;
+      const ux = a * x + ux0;
+      const uy = c * x + uy0;
+      if (ux <= 0 || uy <= 0 || ux >= maxC || uy >= maxC) continue;
 
-      const ux = srcToAligned.a * x + srcToAligned.b * y + srcToAligned.tx;
-      const uy = srcToAligned.c * x + srcToAligned.d * y + srcToAligned.ty;
-      if (ux < 0 || uy < 0 || ux > maxC || uy > maxC) continue;
-
-      if (computeFaceFeatherWeight(ux, uy, cropSize) > 0) {
+      const nx = (ux - half) * invHalf;
+      const ny = (uy - half) * invHalf;
+      if (nx * nx + ny * ny < FEATHER_OUTER_RADIUS_SQ) {
         return true;
       }
     }
@@ -525,10 +613,12 @@ export function faceOverlapsMask(
   maskRgba: Uint8ClampedArray,
   width: number,
   height: number,
-  cropSize = FACE_RESTORE_INPUT_SIZE
+  cropSize = FACE_RESTORE_INPUT_SIZE,
+  maskOffsetX = 0,
+  maskOffsetY = 0
 ): boolean {
   const srcToAligned = estimateSimilarityTransform(face.landmarks, FFHQ_TEMPLATE_512, face, cropSize);
-  return doesAlignedFaceOverlapMask(srcToAligned, maskRgba, width, height, cropSize);
+  return doesAlignedFaceOverlapMask(srcToAligned, maskRgba, width, height, cropSize, maskOffsetX, maskOffsetY);
 }
 
 /**
@@ -592,7 +682,7 @@ export function blendRestoredFaceOntoImage(
   cropSize = FACE_RESTORE_INPUT_SIZE
 ): void {
   const blend = clamp(blendPct / 100, 0, 1);
-  if (blend <= 0) return;
+  if (blend <= 0 || cropSize <= 1) return;
 
   const bounds = computeAlignedFaceBounds(srcToAligned, dstW, dstH, cropSize);
   if (!bounds) return;
@@ -600,72 +690,173 @@ export function blendRestoredFaceOntoImage(
   const maxC = cropSize - 1;
   const { x0, y0, x1, y1 } = bounds;
   const planeSize = cropSize * cropSize;
+  const plane2 = planeSize * 2;
+  const packedLen = planeSize * 4;
+  if (!packedFaceScratch || packedFaceScratch.length !== packedLen) {
+    packedFaceScratch = new Float32Array(packedLen);
+  }
+  const packed = packedFaceScratch;
+  const useFeatherLut = cropSize >= 256;
+  const featherLut = useFeatherLut ? getFaceFeatherLut(cropSize) : null;
+
+  // Pre-pack de-normalized, clamped RGB + precomputed feather into an interleaved buffer
+  for (let i = 0, j = 0; i < planeSize; i++, j += 4) {
+    const rv = (restoredNchw[i] + 1) * 127.5;
+    const gv = (restoredNchw[planeSize + i] + 1) * 127.5;
+    const bv = (restoredNchw[plane2 + i] + 1) * 127.5;
+    packed[j] = rv < 0 ? 0 : rv > 255 ? 255 : rv;
+    packed[j + 1] = gv < 0 ? 0 : gv > 255 ? 255 : gv;
+    packed[j + 2] = bv < 0 ? 0 : bv > 255 ? 255 : bv;
+    packed[j + 3] = featherLut ? featherLut[i] : 0;
+  }
+
+  const rowStride = cropSize * 4;
+  const { a, b, tx, c, d, ty } = srcToAligned;
 
   for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      const ux = srcToAligned.a * x + srcToAligned.b * y + srcToAligned.tx;
-      const uy = srcToAligned.c * x + srcToAligned.d * y + srcToAligned.ty;
-      if (ux < 0 || uy < 0 || ux > maxC || uy > maxC) continue;
+    const ux0 = b * y + tx;
+    const uy0 = d * y + ty;
 
-      const feather = computeFaceFeatherWeight(ux, uy, cropSize);
-      if (feather <= 0) continue;
+    let rowX0 = x0;
+    let rowX1 = x1;
 
-      const dstIdx = (y * dstW + x) * 4;
-      const maskAlpha = maskRgba ? 1 - maskRgba[dstIdx] / 255 : 1;
-      const weight = feather * blend * maskAlpha;
-      if (weight <= 0) continue;
+    if (a > 0) {
+      const lo = Math.floor(-ux0 / a) + 1;
+      const hi = Math.ceil((maxC - ux0) / a) - 1;
+      if (lo > rowX0) rowX0 = lo;
+      if (hi < rowX1) rowX1 = hi;
+    } else if (a < 0) {
+      const lo = Math.floor((maxC - ux0) / a) + 1;
+      const hi = Math.ceil(-ux0 / a) - 1;
+      if (lo > rowX0) rowX0 = lo;
+      if (hi < rowX1) rowX1 = hi;
+    } else if (ux0 <= 0 || ux0 >= maxC) {
+      continue;
+    }
+    if (rowX0 > rowX1) continue;
 
-      const cx0 = Math.floor(ux);
-      const cy0 = Math.floor(uy);
-      const cx1 = Math.min(maxC, cx0 + 1);
-      const cy1 = Math.min(maxC, cy0 + 1);
-      const fx = ux - cx0;
-      const fy = uy - cy0;
-      const wx0 = 1 - fx;
-      const wy0 = 1 - fy;
+    if (c > 0) {
+      const lo = Math.floor(-uy0 / c) + 1;
+      const hi = Math.ceil((maxC - uy0) / c) - 1;
+      if (lo > rowX0) rowX0 = lo;
+      if (hi < rowX1) rowX1 = hi;
+    } else if (c < 0) {
+      const lo = Math.floor((maxC - uy0) / c) + 1;
+      const hi = Math.ceil(-uy0 / c) - 1;
+      if (lo > rowX0) rowX0 = lo;
+      if (hi < rowX1) rowX1 = hi;
+    } else if (uy0 <= 0 || uy0 >= maxC) {
+      continue;
+    }
+    if (rowX0 > rowX1) continue;
 
-      const p00 = cy0 * cropSize + cx0;
-      const p10 = cy0 * cropSize + cx1;
-      const p01 = cy1 * cropSize + cx0;
-      const p11 = cy1 * cropSize + cx1;
+    // Trim any floating-point boundary endpoints so 0 < ux < maxC and 0 < uy < maxC hold across [rowX0, rowX1]
+    while (rowX0 <= rowX1) {
+      const tx0 = a * rowX0 + ux0;
+      const ty0 = c * rowX0 + uy0;
+      if (tx0 > 0 && tx0 < maxC && ty0 > 0 && ty0 < maxC) break;
+      rowX0++;
+    }
+    while (rowX1 >= rowX0) {
+      const tx1 = a * rowX1 + ux0;
+      const ty1 = c * rowX1 + uy0;
+      if (tx1 > 0 && tx1 < maxC && ty1 > 0 && ty1 < maxC) break;
+      rowX1--;
+    }
+    if (rowX0 > rowX1) continue;
 
-      const w00 = wx0 * wy0;
-      const w10 = fx * wy0;
-      const w01 = wx0 * fy;
-      const w11 = fx * fy;
+    let ux = a * rowX0 + ux0;
+    let uy = c * rowX0 + uy0;
+    let dstIdx = (y * dstW + rowX0) * 4;
 
-      const rr = clamp(
-        ((restoredNchw[p00] * w00 + restoredNchw[p10] * w10 + restoredNchw[p01] * w01 + restoredNchw[p11] * w11) * 0.5 + 0.5) * 255,
-        0,
-        255
-      );
-      const rg = clamp(
-        ((restoredNchw[planeSize + p00] * w00 +
-          restoredNchw[planeSize + p10] * w10 +
-          restoredNchw[planeSize + p01] * w01 +
-          restoredNchw[planeSize + p11] * w11) *
-          0.5 +
-          0.5) *
-          255,
-        0,
-        255
-      );
-      const rb = clamp(
-        ((restoredNchw[2 * planeSize + p00] * w00 +
-          restoredNchw[2 * planeSize + p10] * w10 +
-          restoredNchw[2 * planeSize + p01] * w01 +
-          restoredNchw[2 * planeSize + p11] * w11) *
-          0.5 +
-          0.5) *
-          255,
-        0,
-        255
-      );
+    if (maskRgba === undefined && useFeatherLut) {
+      for (let x = rowX0; x <= rowX1; x++, ux += a, uy += c, dstIdx += 4) {
+        const cx0 = ux | 0;
+        const cy0 = uy | 0;
+        const fx = ux - cx0;
+        const fy = uy - cy0;
+        const wx0 = 1 - fx;
+        const wy0 = 1 - fy;
 
-      const inv = 1 - weight;
-      dstRgba[dstIdx] = Math.round(dstRgba[dstIdx] * inv + rr * weight);
-      dstRgba[dstIdx + 1] = Math.round(dstRgba[dstIdx + 1] * inv + rg * weight);
-      dstRgba[dstIdx + 2] = Math.round(dstRgba[dstIdx + 2] * inv + rb * weight);
+        const p00 = (cy0 * cropSize + cx0) * 4;
+        const p10 = p00 + 4;
+        const p01 = p00 + rowStride;
+        const p11 = p01 + 4;
+
+        const w00 = wx0 * wy0;
+        const w10 = fx * wy0;
+        const w01 = wx0 * fy;
+        const w11 = fx * fy;
+
+        const feather =
+          packed[p00 + 3] * w00 +
+          packed[p10 + 3] * w10 +
+          packed[p01 + 3] * w01 +
+          packed[p11 + 3] * w11;
+        if (feather <= 0) continue;
+
+        const rr = packed[p00] * w00 + packed[p10] * w10 + packed[p01] * w01 + packed[p11] * w11;
+        const rg = packed[p00 + 1] * w00 + packed[p10 + 1] * w10 + packed[p01 + 1] * w01 + packed[p11 + 1] * w11;
+        const rb = packed[p00 + 2] * w00 + packed[p10 + 2] * w10 + packed[p01 + 2] * w01 + packed[p11 + 2] * w11;
+
+        const weight = feather * blend;
+        if (weight >= 1) {
+          dstRgba[dstIdx] = (rr + 0.5) | 0;
+          dstRgba[dstIdx + 1] = (rg + 0.5) | 0;
+          dstRgba[dstIdx + 2] = (rb + 0.5) | 0;
+        } else {
+          const inv = 1 - weight;
+          dstRgba[dstIdx] = (dstRgba[dstIdx] * inv + rr * weight + 0.5) | 0;
+          dstRgba[dstIdx + 1] = (dstRgba[dstIdx + 1] * inv + rg * weight + 0.5) | 0;
+          dstRgba[dstIdx + 2] = (dstRgba[dstIdx + 2] * inv + rb * weight + 0.5) | 0;
+        }
+      }
+    } else {
+      for (let x = rowX0; x <= rowX1; x++, ux += a, uy += c, dstIdx += 4) {
+        let maskBlend = blend;
+        if (maskRgba !== undefined) {
+          const maskVal = maskRgba[dstIdx];
+          if (maskVal >= 255) continue;
+          maskBlend = blend * (1 - maskVal * INV_255);
+        }
+
+        const cx0 = ux | 0;
+        const cy0 = uy | 0;
+        const fx = ux - cx0;
+        const fy = uy - cy0;
+        const wx0 = 1 - fx;
+        const wy0 = 1 - fy;
+
+        const p00 = (cy0 * cropSize + cx0) * 4;
+        const p10 = p00 + 4;
+        const p01 = p00 + rowStride;
+        const p11 = p01 + 4;
+
+        const w00 = wx0 * wy0;
+        const w10 = fx * wy0;
+        const w01 = wx0 * fy;
+        const w11 = fx * fy;
+
+        const feather = useFeatherLut
+          ? packed[p00 + 3] * w00 +
+            packed[p10 + 3] * w10 +
+            packed[p01 + 3] * w01 +
+            packed[p11 + 3] * w11
+          : computeFaceFeatherWeight(ux, uy, cropSize);
+        if (feather <= 0) continue;
+
+        const weight = feather * maskBlend;
+        if (weight <= 0) continue;
+
+        const rr = packed[p00] * w00 + packed[p10] * w10 + packed[p01] * w01 + packed[p11] * w11;
+        const rg = packed[p00 + 1] * w00 + packed[p10 + 1] * w10 + packed[p01 + 1] * w01 + packed[p11 + 1] * w11;
+        const rb = packed[p00 + 2] * w00 + packed[p10 + 2] * w10 + packed[p01 + 2] * w01 + packed[p11 + 2] * w11;
+
+        const inv = 1 - weight;
+        dstRgba[dstIdx] = (dstRgba[dstIdx] * inv + rr * weight + 0.5) | 0;
+        dstRgba[dstIdx + 1] = (dstRgba[dstIdx + 1] * inv + rg * weight + 0.5) | 0;
+        dstRgba[dstIdx + 2] = (dstRgba[dstIdx + 2] * inv + rb * weight + 0.5) | 0;
+      }
     }
   }
 }
