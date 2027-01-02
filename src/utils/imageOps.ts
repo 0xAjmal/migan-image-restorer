@@ -1928,22 +1928,56 @@ export function fillTransparentForInpaint(
     const g = parseInt(hex.slice(2, 4), 16) || 0;
     const b = parseInt(hex.slice(4, 6), 16) || 0;
     for (let i = 0; i < data.length; i += 4) {
-      if (data[i + 3] === 0) {
+      if (data[i + 3] < 128) {
         data[i] = r;
         data[i + 1] = g;
         data[i + 2] = b;
+        data[i + 3] = 255;
       }
     }
     return;
   }
 
-  // Horizontal pass: clamp nearest opaque pixel left/right on each row
+  // Only treat solid opaque pixels (alpha >= 128) as true edge seeds so
+  // downscaled/anti-aliased transparent borders never streak dark fringes.
+  const SEED_ALPHA = 128;
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let opaqueCount = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] >= SEED_ALPHA) {
+      sumR += data[i];
+      sumG += data[i + 1];
+      sumB += data[i + 2];
+      opaqueCount += 1;
+    } else {
+      data[i + 3] = 0;
+    }
+  }
+
+  // If a tile/buffer has zero opaque pixels, fill with neutral mid-gray instead of (0,0,0,0) black.
+  if (opaqueCount === 0) {
+    for (let i = 0; i < data.length; i += 4) {
+      data[i] = 128;
+      data[i + 1] = 128;
+      data[i + 2] = 128;
+      data[i + 3] = 255;
+    }
+    return;
+  }
+
+  const avgR = Math.round(sumR / opaqueCount);
+  const avgG = Math.round(sumG / opaqueCount);
+  const avgB = Math.round(sumB / opaqueCount);
+
+  // Horizontal pass: clamp nearest opaque pixel left/right on each row (sentinel alpha = 1)
   for (let y = 0; y < h; y++) {
     let lastR = -1, lastG = 0, lastB = 0;
     const row = y * w * 4;
     for (let x = 0; x < w; x++) {
       const i = row + x * 4;
-      if (data[i + 3] > 0) {
+      if (data[i + 3] >= SEED_ALPHA) {
         lastR = data[i]; lastG = data[i + 1]; lastB = data[i + 2];
       } else if (lastR >= 0) {
         data[i] = lastR; data[i + 1] = lastG; data[i + 2] = lastB; data[i + 3] = 1;
@@ -1952,7 +1986,7 @@ export function fillTransparentForInpaint(
     lastR = -1;
     for (let x = w - 1; x >= 0; x--) {
       const i = row + x * 4;
-      if (data[i + 3] > 1) {
+      if (data[i + 3] >= SEED_ALPHA) {
         lastR = data[i]; lastG = data[i + 1]; lastB = data[i + 2];
       } else if (data[i + 3] === 0 && lastR >= 0) {
         data[i] = lastR; data[i + 1] = lastG; data[i + 2] = lastB; data[i + 3] = 1;
@@ -1976,8 +2010,19 @@ export function fillTransparentForInpaint(
       if (data[i + 3] > 0) {
         lastR = data[i]; lastG = data[i + 1]; lastB = data[i + 2];
       } else if (data[i + 3] === 0 && lastR >= 0) {
-        data[i] = lastR; data[i + 1] = lastG; data[i + 2] = lastB;
+        data[i] = lastR; data[i + 1] = lastG; data[i + 2] = lastB; data[i + 3] = 1;
       }
+    }
+  }
+  // Normalize sentinel alphas and fill any stragglers with image average color
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] === 0) {
+      data[i] = avgR;
+      data[i + 1] = avgG;
+      data[i + 2] = avgB;
+    }
+    if (data[i + 3] < SEED_ALPHA) {
+      data[i + 3] = 255;
     }
   }
 }

@@ -3,14 +3,20 @@ import { MAX_SOURCE_PIXELS } from "../types/document";
 import {
   classifyImageFile,
   computeFitDimensions,
+  extractDroppedFiles,
   getCameraRawLabel,
   getUnsupportedFormatGuidance,
+  isHiddenOsMetadataFile,
   isNativeRasterFile,
   isSupportedImageFile,
   resolveImageFormatLabel,
   resolveImageMimeType,
   routeDroppedFiles,
-  SUPPORTED_RASTER_IMAGE_ACCEPT
+  SUPPORTED_RASTER_IMAGE_ACCEPT,
+  type DataTransferLike,
+  type FileSystemDirectoryEntryLike,
+  type FileSystemEntryLike,
+  type FileSystemFileEntryLike
 } from "./fileImport";
 
 function makeFile(name: string, type = ""): File {
@@ -175,6 +181,240 @@ describe("routeDroppedFiles", () => {
       { busy: false, batchRunning: false }
     );
     expect(result.action).toBe("unsupported");
+  });
+
+  it("rejects hidden OS metadata files (including macOS AppleDouble ._*.jpg)", () => {
+    expect(isHiddenOsMetadataFile(".DS_Store")).toBe(true);
+    expect(isHiddenOsMetadataFile("Thumbs.db")).toBe(true);
+    expect(isHiddenOsMetadataFile("desktop.ini")).toBe(true);
+    expect(isHiddenOsMetadataFile("._IMG_001.jpg")).toBe(true);
+    expect(isHiddenOsMetadataFile("shoot/._DSC001.ARW")).toBe(true);
+    expect(isHiddenOsMetadataFile("IMG_001.jpg")).toBe(false);
+
+    expect(isSupportedImageFile(makeFile(".DS_Store", ""))).toBe(false);
+    expect(isSupportedImageFile(makeFile("Thumbs.db", ""))).toBe(false);
+    expect(isSupportedImageFile(makeFile("._photo.jpg", "image/jpeg"))).toBe(false);
+    expect(classifyImageFile(makeFile("._logo.png", "image/png"))).toBeNull();
+  });
+
+  it("routes dropped folders directly to batch and reports empty/non-image folders as unsupported", () => {
+    const imgA = makeFile("front.jpg", "image/jpeg");
+    const imgB = makeFile("side.png", "image/png");
+    const sidecar = makeFile("front.xmp", "");
+    const dsStore = makeFile(".DS_Store", "");
+
+    expect(
+      routeDroppedFiles([imgA, sidecar, dsStore, imgB], {
+        busy: false,
+        batchRunning: false,
+        fromDirectory: true
+      })
+    ).toEqual({
+      action: "open-batch",
+      files: [imgA, imgB],
+      skippedCount: 2
+    });
+
+    // Empty dropped folder produces an actionable error rather than being ignored
+    const emptyFolder = routeDroppedFiles([], {
+      busy: false,
+      batchRunning: false,
+      fromDirectory: true
+    });
+    expect(emptyFolder.action).toBe("unsupported");
+    if (emptyFolder.action === "unsupported") {
+      expect(emptyFolder.message).toMatch(/no supported images were found in the dropped folder/i);
+    }
+
+    // Folder containing only non-image or OS metadata files produces unsupported error
+    const nonImageFolder = routeDroppedFiles([dsStore, sidecar], {
+      busy: false,
+      batchRunning: false,
+      fromDirectory: true
+    });
+    expect(nonImageFolder.action).toBe("unsupported");
+    if (nonImageFolder.action === "unsupported") {
+      expect(nonImageFolder.message).toMatch(/no supported images were found in the dropped folder/i);
+    }
+
+    // Folder drop is blocked while batch job or Studio operation is running
+    const blockedFolder = routeDroppedFiles([], {
+      busy: false,
+      batchRunning: true,
+      fromDirectory: true
+    });
+    expect(blockedFolder.action).toBe("blocked");
+  });
+});
+
+function makeFileEntry(file: File): FileSystemFileEntryLike {
+  return {
+    isFile: true,
+    isDirectory: false,
+    name: file.name,
+    file(success) {
+      success(file);
+    }
+  };
+}
+
+function makeDirEntry(
+  name: string,
+  children: FileSystemEntryLike[],
+  pageSize = 100
+): FileSystemDirectoryEntryLike {
+  return {
+    isFile: false,
+    isDirectory: true,
+    name,
+    createReader() {
+      let offset = 0;
+      return {
+        readEntries(success) {
+          if (offset >= children.length) {
+            success([]);
+            return;
+          }
+          const slice = children.slice(offset, offset + pageSize);
+          offset += slice.length;
+          success(slice);
+        }
+      };
+    }
+  };
+}
+
+describe("extractDroppedFiles", () => {
+  it("recursively traverses nested directories and preserves sidecar/metadata files for skipping", async () => {
+    const rootImg = makeFile("hero.png", "image/png");
+    const nestedImg = makeFile("angle-1.jpg", "image/jpeg");
+    const deepRaw = makeFile("DSC0001.ARW", "");
+    const dsStore = makeFile(".DS_Store", "");
+    const xmp = makeFile("angle-1.xmp", "");
+
+    const shootDir = makeDirEntry("shoot", [
+      makeFileEntry(rootImg),
+      makeFileEntry(dsStore),
+      makeDirEntry("angles", [
+        makeFileEntry(nestedImg),
+        makeFileEntry(xmp),
+        makeDirEntry("raw", [makeFileEntry(deepRaw)])
+      ]),
+      makeDirEntry("__MACOSX", [makeFileEntry(makeFile("._hero.png", "image/png"))])
+    ]);
+
+    const dt: DataTransferLike = {
+      items: [{ kind: "file", webkitGetAsEntry: () => shootDir }],
+      files: [makeFile("shoot", "")]
+    };
+
+    const result = await extractDroppedFiles(dt);
+    expect(result.fromDirectory).toBe(true);
+    expect(result.truncated).toBe(false);
+    expect(result.files.map(f => f.name)).toEqual([
+      "hero.png",
+      ".DS_Store",
+      "angle-1.jpg",
+      "angle-1.xmp",
+      "DSC0001.ARW"
+    ]);
+  });
+
+  it("reads all entries when a directory has more than 100 files across multiple readEntries pages", async () => {
+    const entries: FileSystemEntryLike[] = [];
+    for (let i = 1; i <= 135; i += 1) {
+      entries.push(makeFileEntry(makeFile(`img-${i}.jpg`, "image/jpeg")));
+    }
+
+    const largeDir = makeDirEntry("large-shoot", entries, 100);
+    const result = await extractDroppedFiles({
+      items: [{ kind: "file", webkitGetAsEntry: () => largeDir }],
+      files: []
+    });
+
+    expect(result.fromDirectory).toBe(true);
+    expect(result.truncated).toBe(false);
+    expect(result.files).toHaveLength(135);
+    expect(result.files[0].name).toBe("img-1.jpg");
+    expect(result.files[134].name).toBe("img-135.jpg");
+  });
+
+  it("returns fromDirectory=true and empty files array when an empty folder is dropped", async () => {
+    const emptyDir = makeDirEntry("empty-folder", []);
+    const result = await extractDroppedFiles({
+      items: [{ kind: "file", webkitGetAsEntry: () => emptyDir }],
+      files: []
+    });
+    expect(result).toEqual({
+      files: [],
+      fromDirectory: true,
+      truncated: false
+    });
+  });
+
+  it("enforces maxDepth and maxFiles caps without hanging", async () => {
+    const deepFile = makeFile("too-deep.png", "image/png");
+    const shallowFile = makeFile("ok.png", "image/png");
+    const tree = makeDirEntry("lvl0", [
+      makeFileEntry(shallowFile),
+      makeDirEntry("lvl1", [
+        makeDirEntry("lvl2", [makeFileEntry(deepFile)])
+      ])
+    ]);
+
+    const depthCapped = await extractDroppedFiles(
+      { items: [{ kind: "file", webkitGetAsEntry: () => tree }] },
+      { maxDepth: 2 }
+    );
+    expect(depthCapped.truncated).toBe(true);
+    expect(depthCapped.files.map(f => f.name)).toEqual(["ok.png"]);
+
+    const manyEntries = Array.from({ length: 10 }, (_, idx) =>
+      makeFileEntry(makeFile(`photo-${idx}.png`, "image/png"))
+    );
+    const fileCapped = await extractDroppedFiles(
+      { items: [{ kind: "file", webkitGetAsEntry: () => makeDirEntry("bulk", manyEntries) }] },
+      { maxFiles: 4 }
+    );
+    expect(fileCapped.truncated).toBe(true);
+    expect(fileCapped.files).toHaveLength(4);
+  });
+
+  it("falls back to dataTransfer.files when items or webkitGetAsEntry is unavailable", async () => {
+    const a = makeFile("a.png", "image/png");
+    const b = makeFile("b.webp", "image/webp");
+
+    const noItems = await extractDroppedFiles({ files: [a, b] });
+    expect(noItems).toEqual({
+      files: [a, b],
+      fromDirectory: false,
+      truncated: false
+    });
+
+    const noWebkitGetAsEntry = await extractDroppedFiles({
+      items: [{ kind: "file" }],
+      files: [a]
+    });
+    expect(noWebkitGetAsEntry).toEqual({
+      files: [a],
+      fromDirectory: false,
+      truncated: false
+    });
+  });
+
+  it("snapshots dataTransfer.items synchronously before the drop event clears DataTransfer", async () => {
+    const img = makeFile("sync-snapshot.png", "image/png");
+    const dir = makeDirEntry("shoot", [makeFileEntry(img)]);
+    const mutableItems = [{ kind: "file", webkitGetAsEntry: () => dir }];
+    const dt: DataTransferLike = { items: mutableItems, files: [] };
+
+    const promise = extractDroppedFiles(dt);
+    // Simulate browser clearing DataTransfer immediately after the drop handler returns
+    mutableItems.length = 0;
+
+    const result = await promise;
+    expect(result.fromDirectory).toBe(true);
+    expect(result.files.map(f => f.name)).toEqual(["sync-snapshot.png"]);
   });
 });
 

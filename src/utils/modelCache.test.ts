@@ -110,6 +110,7 @@ describe("modelCache Cache Storage helpers", () => {
   it("exposes all manifest models in MODEL_CATALOG_LIST", () => {
     const expectedKeys = [
       "migan",
+      "lama",
       "span2x",
       "span4x",
       "cutout",
@@ -120,8 +121,9 @@ describe("modelCache Cache Storage helpers", () => {
       "samDecoder",
       "colorize",
       "depth",
-      "nitroDit",
-      "nitroVae"
+      "dl2TextEncoder",
+      "dl2Transformer",
+      "dl2VaeDecoder"
     ];
     expect(MODEL_CATALOG_LIST.map(e => e.key)).toEqual(expectedKeys);
     expect(MODEL_CATALOG_LIST.map(e => e.key).sort()).toEqual(Object.keys(modelManifest).sort());
@@ -144,6 +146,7 @@ describe("modelCache Cache Storage helpers", () => {
     expect(result.totalCachedBytes).toBe(0);
     expect(result.entries.map(e => e.key)).toEqual([
       "migan",
+      "lama",
       "span2x",
       "span4x",
       "cutout",
@@ -154,8 +157,9 @@ describe("modelCache Cache Storage helpers", () => {
       "samDecoder",
       "colorize",
       "depth",
-      "nitroDit",
-      "nitroVae"
+      "dl2TextEncoder",
+      "dl2Transformer",
+      "dl2VaeDecoder"
     ]);
     expect(result.entries.every(e => !e.cached)).toBe(true);
     expect(result.entries.every(e => e.maxBytes === MODEL_CATALOG[e.key].maxBytes)).toBe(true);
@@ -214,7 +218,7 @@ describe("modelCache Cache Storage helpers", () => {
 
     const initial = await inspectModelCache();
     expect(initial.supported).toBe(true);
-    expect(initial.entries).toHaveLength(13);
+    expect(initial.entries).toHaveLength(15);
     expect(initial.totalCachedBytes).toBe(
       1024 * 1024 + 512 * 1024 + 256 * 1024 + 64 * 1024 + 2 * 1024 * 1024
     );

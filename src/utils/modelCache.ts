@@ -4,6 +4,7 @@ export const MODEL_CACHE_NAME = "migan-model-v2";
 
 export type ModelKey =
   | "migan"
+  | "lama"
   | "span2x"
   | "span4x"
   | "cutout"
@@ -14,8 +15,9 @@ export type ModelKey =
   | "samDecoder"
   | "colorize"
   | "depth"
-  | "nitroDit"
-  | "nitroVae";
+  | "dl2TextEncoder"
+  | "dl2Transformer"
+  | "dl2VaeDecoder";
 
 export interface ModelCatalogEntry {
   key: ModelKey;
@@ -29,21 +31,34 @@ export interface ModelCatalogEntry {
   localFile: string;
   url: string;
   sha256: string;
+  remoteOnly?: boolean;
   maxBytes: number;
 }
 
 export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   migan: {
     key: "migan",
-    description: "Removes brushed objects and fills outpaint borders",
-    name: "Object Removal & Fill",
-    displayName: "Object Removal & Fill",
-    taskSummary: "Removes objects and fills expanded edges",
+    description: "Fast removal for small brushed objects and spots",
+    name: "Fast Object Removal",
+    displayName: "Fast Object Removal",
+    taskSummary: "Removes small objects quickly in the browser",
     technicalName: "MI-GAN",
-    approxSize: "~28 MB",
-    label: "Object Removal (MI-GAN) (~28 MB)",
+    approxSize: "~27 MB",
+    label: "Object Removal (MI-GAN) (~27 MB)",
     ...modelManifest.migan,
     maxBytes: 28_079_181
+  },
+  lama: {
+    key: "lama",
+    description: "Seamless canvas expansion and large-area structural fill",
+    name: "HQ Outpaint & Large Fill",
+    displayName: "HQ Outpaint & Large Fill",
+    taskSummary: "Extends image borders and fills large areas seamlessly",
+    technicalName: "LaMa 512 FP16",
+    approxSize: "~102 MB",
+    label: "HQ Outpaint & Fill (~102 MB)",
+    ...modelManifest.lama,
+    maxBytes: 106_559_381
   },
   span2x: {
     key: "span2x",
@@ -62,12 +77,12 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     description: "Quadruples image resolution with AI detail",
     name: "4× AI Upscaler",
     displayName: "4× AI Upscaler",
-    taskSummary: "Quadruples resolution for clean enlargements",
-    technicalName: "4x ClearReality SPAN",
+    taskSummary: "Quadruples resolution for clean photo enlargements",
+    technicalName: "4x PurePhoto SPAN",
     approxSize: "~1.6 MB",
     label: "4x Upscale (~1.6 MB)",
     ...modelManifest.span4x,
-    maxBytes: 1_718_947
+    maxBytes: 1_721_421
   },
   cutout: {
     key: "cutout",
@@ -111,11 +126,11 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     name: "Face Restoration",
     displayName: "Face Restoration",
     taskSummary: "Sharpens and restores blurry portrait faces",
-    technicalName: "CodeFormer Face Restorer",
-    approxSize: "~180 MB",
-    label: "Face Restoration (~180 MB)",
+    technicalName: "GFPGAN v1.4 W8",
+    approxSize: "~84 MB",
+    label: "Face Restoration (~84 MB)",
     ...modelManifest.faceRestore,
-    maxBytes: 188_577_164
+    maxBytes: 87_610_198
   },
   samEncoder: {
     key: "samEncoder",
@@ -146,53 +161,66 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     name: "AI Photo Colorizer",
     displayName: "AI Photo Colorizer",
     taskSummary: "Adds natural color to monochrome or faded photos",
-    technicalName: "DDColor Tiny",
+    technicalName: "DDColor Tiny INT8",
     description: "Adds natural color to monochrome or faded photos",
-    approxSize: "~129 MB",
-    label: "DDColor Tiny Colorizer (~129 MB)",
+    approxSize: "~64 MB",
+    label: "DDColor Tiny Colorizer INT8 (~64 MB)",
     ...modelManifest.colorize,
-    maxBytes: 135_602_344
+    maxBytes: 67_144_383
   },
   depth: {
     key: "depth",
     name: "Depth Estimation",
     displayName: "Depth Estimation",
     taskSummary: "Estimates scene depth for progressive lens blur",
-    technicalName: "Depth Anything V2 Small",
+    technicalName: "Depth Anything V2 Small Q4F16",
     description: "Estimates scene depth for progressive lens blur",
-    approxSize: "~26 MB",
-    label: "Depth Estimation (~26 MB)",
+    approxSize: "~18 MB",
+    label: "Depth Estimation (~18 MB)",
     ...modelManifest.depth,
-    maxBytes: 27_258_801
+    maxBytes: 19_126_267
   },
-  nitroDit: {
-    key: "nitroDit",
-    name: "Nitro-E Text-to-Image DiT",
-    displayName: "Nitro-E Generator (Q4)",
-    taskSummary: "Generates 512×512 images from text prompts in 4 steps",
-    technicalName: "Nitro-E 512px Q4",
-    description: "4-step flow-matching diffusion transformer (Q4)",
-    approxSize: "~258 MB",
-    label: "Nitro-E DiT Q4 (~258 MB)",
-    ...modelManifest.nitroDit,
-    maxBytes: 257_932_798
+  dl2TextEncoder: {
+    key: "dl2TextEncoder",
+    name: "DreamLite2 Text Encoder Graph",
+    displayName: "DreamLite2 Text Encoder Graph",
+    taskSummary: "Tokenized prompt conditioning graph for DreamLite2-mobile (Non-Commercial CC BY-NC 4.0)",
+    technicalName: "Qwen3.5-0.8B GPTQ Q4",
+    description: "Text-only Qwen3.5-0.8B prompt encoder graph (CC BY-NC 4.0)",
+    approxSize: "~5.9 MB",
+    label: "DreamLite2 Text Encoder Graph (~5.9 MB)",
+    ...modelManifest.dl2TextEncoder,
+    maxBytes: 5_916_245
   },
-  nitroVae: {
-    key: "nitroVae",
-    name: "Nitro-E DC-AE Decoder",
-    displayName: "Nitro-E Decoder (MP16)",
-    taskSummary: "Decodes generated 32-channel latents into 512×512 pixels on WebGPU",
-    technicalName: "DC-AE f32c32 MP16",
-    description: "FP16-weight / FP32-compute WebGPU decoder (zero attention overflow)",
-    approxSize: "~319 MB",
-    label: "DC-AE Decoder MP16 (~319 MB)",
-    ...modelManifest.nitroVae,
-    maxBytes: 319_120_424
+  dl2Transformer: {
+    key: "dl2Transformer",
+    name: "DreamLite2 Image Generator Graph",
+    displayName: "DreamLite2 Image Generator Graph",
+    taskSummary: "4-step CFG-free flow-matching transformer for 512×512 generation (Non-Commercial CC BY-NC 4.0)",
+    technicalName: "DreamLite2-mobile 0.39B DiT GPTQ Q4",
+    description: "4-step hybrid DiT generator graph (CC BY-NC 4.0)",
+    approxSize: "~2.1 MB",
+    label: "DreamLite2 DiT Graph (~2.1 MB)",
+    ...modelManifest.dl2Transformer,
+    maxBytes: 2_062_974
+  },
+  dl2VaeDecoder: {
+    key: "dl2VaeDecoder",
+    name: "DreamLite2 Image Decoder",
+    displayName: "DreamLite2 Image Decoder",
+    taskSummary: "Decodes 32-channel latents into 512×512 RGB images",
+    technicalName: "TAEF2 Decoder FP16",
+    description: "Tiny autoencoder FP16 decoder (MIT)",
+    approxSize: "~2.7 MB",
+    label: "TAEF2 Decoder FP16 (~2.7 MB)",
+    ...modelManifest.dl2VaeDecoder,
+    maxBytes: 2_710_714
   }
 };
 
 export const MODEL_CATALOG_LIST: ModelCatalogEntry[] = [
   MODEL_CATALOG.migan,
+  MODEL_CATALOG.lama,
   MODEL_CATALOG.span2x,
   MODEL_CATALOG.span4x,
   MODEL_CATALOG.cutout,
@@ -203,8 +231,9 @@ export const MODEL_CATALOG_LIST: ModelCatalogEntry[] = [
   MODEL_CATALOG.samDecoder,
   MODEL_CATALOG.colorize,
   MODEL_CATALOG.depth,
-  MODEL_CATALOG.nitroDit,
-  MODEL_CATALOG.nitroVae
+  MODEL_CATALOG.dl2TextEncoder,
+  MODEL_CATALOG.dl2Transformer,
+  MODEL_CATALOG.dl2VaeDecoder
 ];
 
 export interface ModelCacheEntryStatus {

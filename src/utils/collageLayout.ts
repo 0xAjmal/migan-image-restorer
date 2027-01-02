@@ -16,6 +16,10 @@ export const COLLAGE_MAX_IMAGES = 16;
 export const COLLAGE_PREVIEW_MAX_DIM = 1400;
 export const COLLAGE_PROXY_MAX_DIM = 768;
 export const COLLAGE_DEFAULT_EXPORT_LONG_EDGE = 2400;
+export const COLLAGE_DEFAULT_HERO_SPLIT = 0.62;
+export const COLLAGE_MIN_TRACK_SHARE = 0.12;
+export const COLLAGE_DIVIDER_SNAP_STEP = 0.05;
+export const COLLAGE_DIVIDER_MIN_HIT_BAND_PX = 12;
 
 export type CollagePresetId =
   | "2x1"
@@ -26,7 +30,7 @@ export type CollagePresetId =
   | "hero-strip"
   | "contact-sheet";
 
-export type CollageAspectRatioId = "1:1" | "4:5" | "16:9" | "3:2" | "a4";
+export type CollageAspectRatioId = "1:1" | "4:5" | "16:9" | "9:16" | "3:2" | "2:3" | "a4";
 
 export type CollageCellFit = ComparisonAlignMode;
 
@@ -57,7 +61,9 @@ export const COLLAGE_ASPECT_RATIOS: readonly CollageAspectRatioMeta[] = [
   { id: "1:1", label: "1:1", ratioW: 1, ratioH: 1 },
   { id: "4:5", label: "4:5", ratioW: 4, ratioH: 5 },
   { id: "16:9", label: "16:9", ratioW: 16, ratioH: 9 },
+  { id: "9:16", label: "9:16", ratioW: 9, ratioH: 16 },
   { id: "3:2", label: "3:2", ratioW: 3, ratioH: 2 },
+  { id: "2:3", label: "2:3", ratioW: 2, ratioH: 3 },
   { id: "a4", label: "A4", ratioW: 210, ratioH: 297 }
 ];
 
@@ -86,6 +92,12 @@ export interface CollageLayoutOptions {
   cornerRadius: number;
   bgColor: string;
   showCaptions: boolean;
+  /** Optional normalized column track weights (sum to 1) */
+  colWeights?: number[];
+  /** Optional normalized row track weights (sum to 1) */
+  rowWeights?: number[];
+  /** Optional hero panel split share (0.12..0.88, defaults to 0.62) for hero-strip preset */
+  heroSplit?: number;
 }
 
 export const DEFAULT_COLLAGE_OPTIONS: CollageLayoutOptions = {
@@ -108,8 +120,138 @@ export interface CollageCellRect {
   captionH: number;
 }
 
+export type CollageDividerKind = "col" | "row" | "hero";
+export type CollageDividerOrientation = "vertical" | "horizontal";
+
+export interface CollageDivider {
+  id: string;
+  kind: CollageDividerKind;
+  orientation: CollageDividerOrientation;
+  /** Track index immediately before the divider (0 for hero, 0..trackCount-2 for col/row) */
+  index: number;
+  /** Number of tracks along this divider's resizable axis */
+  trackCount: number;
+  /** Divider center X in canvas pixels */
+  x: number;
+  /** Divider center Y in canvas pixels */
+  y: number;
+  /** Segment start along the divider's length (y for vertical, x for horizontal) */
+  start: number;
+  /** Segment end along the divider's length (y for vertical, x for horizontal) */
+  end: number;
+  /** Visual gutter width in canvas pixels */
+  gutter: number;
+  /** Origin of the resizable track axis in canvas pixels (innerX or innerY) */
+  axisOrigin: number;
+  /** Total resizable span excluding gutters in canvas pixels */
+  axisAvailableSpan: number;
+  /** Normalized share (0..1) of the track immediately before the divider */
+  beforeShare: number;
+  /** Normalized share (0..1) of the track immediately after the divider */
+  afterShare: number;
+}
+
+export interface CollagePreviewDividerOverlay {
+  hoveredId?: string | null;
+  activeId?: string | null;
+}
+
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+/**
+ * Normalizes a track-weight array to sum to 1 while enforcing a minimum share
+ * per track (defaults to 12%). Falls back to equal weights when undefined or invalid.
+ */
+export function normalizeTrackWeights(
+  weights: readonly number[] | undefined,
+  count: number,
+  minShare = COLLAGE_MIN_TRACK_SHARE
+): number[] {
+  if (count <= 0) return [];
+  if (count === 1) return [1];
+
+  const safeMin = clamp(minShare, 0, 1 / count);
+  if (!weights || weights.length !== count) {
+    return Array.from({ length: count }, () => 1 / count);
+  }
+
+  let total = 0;
+  for (let i = 0; i < count; i++) {
+    const w = weights[i];
+    if (!Number.isFinite(w) || w <= 0) {
+      return Array.from({ length: count }, () => 1 / count);
+    }
+    total += w;
+  }
+
+  const normalized = weights.map(w => w / total);
+
+  // Iteratively enforce safeMin so no track collapses below the minimum share
+  for (let pass = 0; pass < count + 1; pass++) {
+    let deficit = 0;
+    let flexibleSum = 0;
+    for (let i = 0; i < count; i++) {
+      if (normalized[i] < safeMin) {
+        deficit += safeMin - normalized[i];
+        normalized[i] = safeMin;
+      } else if (normalized[i] > safeMin) {
+        flexibleSum += normalized[i] - safeMin;
+      }
+    }
+    if (deficit <= 1e-9) break;
+    if (flexibleSum <= 1e-9) {
+      return Array.from({ length: count }, () => 1 / count);
+    }
+    const scale = Math.max(0, (flexibleSum - deficit) / flexibleSum);
+    for (let i = 0; i < count; i++) {
+      if (normalized[i] > safeMin) {
+        normalized[i] = safeMin + (normalized[i] - safeMin) * scale;
+      }
+    }
+  }
+
+  const finalSum = normalized.reduce((acc, v) => acc + v, 0);
+  if (finalSum <= 0) {
+    return Array.from({ length: count }, () => 1 / count);
+  }
+  return normalized.map(v => v / finalSum);
+}
+
+/**
+ * Clamps and normalizes the hero-strip split share to `[minShare, 1 - minShare]`,
+ * defaulting to 0.62 when unset.
+ */
+export function normalizeHeroSplit(
+  heroSplit: number | undefined,
+  minShare = COLLAGE_MIN_TRACK_SHARE
+): number {
+  if (heroSplit === undefined || !Number.isFinite(heroSplit)) {
+    return COLLAGE_DEFAULT_HERO_SPLIT;
+  }
+  const safeMin = clamp(minShare, 0.05, 0.49);
+  return clamp(heroSplit, safeMin, 1 - safeMin);
+}
+
+/**
+ * Returns true if the layout options currently contain any non-default custom
+ * column/row track weights or hero-strip split.
+ */
+export function hasCustomCollageSplits(options: CollageLayoutOptions): boolean {
+  if (
+    options.heroSplit !== undefined &&
+    Math.abs(normalizeHeroSplit(options.heroSplit) - COLLAGE_DEFAULT_HERO_SPLIT) > 1e-4
+  ) {
+    return true;
+  }
+  const isCustomWeights = (weights: readonly number[] | undefined): boolean => {
+    if (!weights || weights.length < 2) return false;
+    const norm = normalizeTrackWeights(weights, weights.length);
+    const equal = 1 / norm.length;
+    return norm.some(w => Math.abs(w - equal) > 1e-4);
+  };
+  return isCustomWeights(options.colWeights) || isCustomWeights(options.rowWeights);
 }
 
 export function getAspectRatioMeta(id: CollageAspectRatioId): CollageAspectRatioMeta {
@@ -228,16 +370,46 @@ function makeCell(
   };
 }
 
-/**
- * Computes exact pixel cell rectangles for any of the 7 supported collage presets.
- * Padding and gutter scale proportionally with canvas size relative to a 1000px short edge.
- */
-export function computeCollageGridCells(
+interface TrackSpan {
+  start: number;
+  size: number;
+}
+
+function computeTrackSpans(
+  origin: number,
+  innerSpan: number,
+  gutter: number,
+  weights: readonly number[]
+): TrackSpan[] {
+  const count = weights.length;
+  if (count <= 0) return [];
+  const totalGutter = gutter * (count - 1);
+  const available = Math.max(count, innerSpan - totalGutter);
+  const spans: TrackSpan[] = [];
+  let cursor = origin;
+  for (let i = 0; i < count; i++) {
+    const isLast = i === count - 1;
+    const rawSize = available * weights[i];
+    const size = isLast
+      ? Math.max(1, origin + innerSpan - cursor)
+      : Math.max(1, rawSize);
+    spans.push({ start: cursor, size });
+    cursor += size + gutter;
+  }
+  return spans;
+}
+
+interface ComputedCollageGeometry {
+  cells: CollageCellRect[];
+  dividers: CollageDivider[];
+}
+
+function computeCollageGeometry(
   canvasW: number,
   canvasH: number,
   options: CollageLayoutOptions,
   itemCount: number
-): CollageCellRect[] {
+): ComputedCollageGeometry {
   const safeW = Math.max(64, Math.round(canvasW));
   const safeH = Math.max(64, Math.round(canvasH));
   const scaleFactor = Math.min(safeW, safeH) / 1000;
@@ -251,35 +423,114 @@ export function computeCollageGridCells(
 
   if (options.preset === "hero-strip") {
     const stripCount = clamp(Math.max(itemCount - 1, 2), 1, 5);
+    const split = normalizeHeroSplit(options.heroSplit);
     const cells: CollageCellRect[] = [];
+    const dividers: CollageDivider[] = [];
+
     if (safeW >= safeH) {
-      // Landscape / square: large hero left (62%), vertical strip right (38%)
-      const heroW = Math.max(1, Math.round((innerW - gutter) * 0.62));
+      // Landscape / square: large hero left, vertical strip right
+      const availableW = Math.max(2, innerW - gutter);
+      const heroW = Math.max(1, Math.round(availableW * split));
       const stripW = Math.max(1, innerW - gutter - heroW);
+      const stripX = innerX + heroW + gutter;
       cells.push(makeCell(0, innerX, innerY, heroW, innerH, options.showCaptions, scaleFactor));
-      const totalGutterH = gutter * (stripCount - 1);
-      const cellH = Math.max(1, (innerH - totalGutterH) / stripCount);
+
+      dividers.push({
+        id: "hero",
+        kind: "hero",
+        orientation: "vertical",
+        index: 0,
+        trackCount: 2,
+        x: innerX + heroW + gutter / 2,
+        y: innerY + innerH / 2,
+        start: innerY,
+        end: innerY + innerH,
+        gutter,
+        axisOrigin: innerX,
+        axisAvailableSpan: availableW,
+        beforeShare: split,
+        afterShare: 1 - split
+      });
+
+      const stripWeights = normalizeTrackWeights(options.rowWeights, stripCount);
+      const stripSpans = computeTrackSpans(innerY, innerH, gutter, stripWeights);
+      const stripAvailableH = Math.max(stripCount, innerH - gutter * (stripCount - 1));
       for (let i = 0; i < stripCount; i++) {
-        const cy = innerY + i * (cellH + gutter);
-        const isLast = i === stripCount - 1;
-        const actualH = isLast ? innerY + innerH - cy : cellH;
-        cells.push(makeCell(i + 1, innerX + heroW + gutter, cy, stripW, actualH, options.showCaptions, scaleFactor));
+        const span = stripSpans[i];
+        cells.push(makeCell(i + 1, stripX, span.start, stripW, span.size, options.showCaptions, scaleFactor));
+        if (i < stripCount - 1) {
+          const dividerY = span.start + span.size + gutter / 2;
+          dividers.push({
+            id: `row-${i}`,
+            kind: "row",
+            orientation: "horizontal",
+            index: i,
+            trackCount: stripCount,
+            x: stripX + stripW / 2,
+            y: dividerY,
+            start: stripX,
+            end: stripX + stripW,
+            gutter,
+            axisOrigin: innerY,
+            axisAvailableSpan: stripAvailableH,
+            beforeShare: stripWeights[i],
+            afterShare: stripWeights[i + 1]
+          });
+        }
       }
     } else {
-      // Portrait: large hero top (62%), horizontal strip bottom (38%)
-      const heroH = Math.max(1, Math.round((innerH - gutter) * 0.62));
+      // Portrait: large hero top, horizontal strip bottom
+      const availableH = Math.max(2, innerH - gutter);
+      const heroH = Math.max(1, Math.round(availableH * split));
       const stripH = Math.max(1, innerH - gutter - heroH);
+      const stripY = innerY + heroH + gutter;
       cells.push(makeCell(0, innerX, innerY, innerW, heroH, options.showCaptions, scaleFactor));
-      const totalGutterW = gutter * (stripCount - 1);
-      const cellW = Math.max(1, (innerW - totalGutterW) / stripCount);
+
+      dividers.push({
+        id: "hero",
+        kind: "hero",
+        orientation: "horizontal",
+        index: 0,
+        trackCount: 2,
+        x: innerX + innerW / 2,
+        y: innerY + heroH + gutter / 2,
+        start: innerX,
+        end: innerX + innerW,
+        gutter,
+        axisOrigin: innerY,
+        axisAvailableSpan: availableH,
+        beforeShare: split,
+        afterShare: 1 - split
+      });
+
+      const stripWeights = normalizeTrackWeights(options.colWeights, stripCount);
+      const stripSpans = computeTrackSpans(innerX, innerW, gutter, stripWeights);
+      const stripAvailableW = Math.max(stripCount, innerW - gutter * (stripCount - 1));
       for (let i = 0; i < stripCount; i++) {
-        const cx = innerX + i * (cellW + gutter);
-        const isLast = i === stripCount - 1;
-        const actualW = isLast ? innerX + innerW - cx : cellW;
-        cells.push(makeCell(i + 1, cx, innerY + heroH + gutter, actualW, stripH, options.showCaptions, scaleFactor));
+        const span = stripSpans[i];
+        cells.push(makeCell(i + 1, span.start, stripY, span.size, stripH, options.showCaptions, scaleFactor));
+        if (i < stripCount - 1) {
+          const dividerX = span.start + span.size + gutter / 2;
+          dividers.push({
+            id: `col-${i}`,
+            kind: "col",
+            orientation: "vertical",
+            index: i,
+            trackCount: stripCount,
+            x: dividerX,
+            y: stripY + stripH / 2,
+            start: stripY,
+            end: stripY + stripH,
+            gutter,
+            axisOrigin: innerX,
+            axisAvailableSpan: stripAvailableW,
+            beforeShare: stripWeights[i],
+            afterShare: stripWeights[i + 1]
+          });
+        }
       }
     }
-    return cells;
+    return { cells, dividers };
   }
 
   let cols = 2;
@@ -313,23 +564,217 @@ export function computeCollageGridCells(
     }
   }
 
-  const totalGutterW = gutter * (cols - 1);
-  const totalGutterH = gutter * (rows - 1);
-  const cellW = Math.max(1, (innerW - totalGutterW) / cols);
-  const cellH = Math.max(1, (innerH - totalGutterH) / rows);
+  const colWeights = normalizeTrackWeights(options.colWeights, cols);
+  const rowWeights = normalizeTrackWeights(options.rowWeights, rows);
+  const colSpans = computeTrackSpans(innerX, innerW, gutter, colWeights);
+  const rowSpans = computeTrackSpans(innerY, innerH, gutter, rowWeights);
 
   const cells: CollageCellRect[] = [];
   let index = 0;
   for (let r = 0; r < rows; r++) {
-    const cy = innerY + r * (cellH + gutter);
-    const actualH = r === rows - 1 ? innerY + innerH - cy : cellH;
+    const rowSpan = rowSpans[r];
     for (let c = 0; c < cols; c++) {
-      const cx = innerX + c * (cellW + gutter);
-      const actualW = c === cols - 1 ? innerX + innerW - cx : cellW;
-      cells.push(makeCell(index++, cx, cy, actualW, actualH, options.showCaptions, scaleFactor));
+      const colSpan = colSpans[c];
+      cells.push(makeCell(index++, colSpan.start, rowSpan.start, colSpan.size, rowSpan.size, options.showCaptions, scaleFactor));
     }
   }
-  return cells;
+
+  const dividers: CollageDivider[] = [];
+  const availableW = Math.max(cols, innerW - gutter * (cols - 1));
+  for (let c = 0; c < cols - 1; c++) {
+    const span = colSpans[c];
+    const dividerX = span.start + span.size + gutter / 2;
+    dividers.push({
+      id: `col-${c}`,
+      kind: "col",
+      orientation: "vertical",
+      index: c,
+      trackCount: cols,
+      x: dividerX,
+      y: innerY + innerH / 2,
+      start: innerY,
+      end: innerY + innerH,
+      gutter,
+      axisOrigin: innerX,
+      axisAvailableSpan: availableW,
+      beforeShare: colWeights[c],
+      afterShare: colWeights[c + 1]
+    });
+  }
+
+  const availableH = Math.max(rows, innerH - gutter * (rows - 1));
+  for (let r = 0; r < rows - 1; r++) {
+    const span = rowSpans[r];
+    const dividerY = span.start + span.size + gutter / 2;
+    dividers.push({
+      id: `row-${r}`,
+      kind: "row",
+      orientation: "horizontal",
+      index: r,
+      trackCount: rows,
+      x: innerX + innerW / 2,
+      y: dividerY,
+      start: innerX,
+      end: innerX + innerW,
+      gutter,
+      axisOrigin: innerY,
+      axisAvailableSpan: availableH,
+      beforeShare: rowWeights[r],
+      afterShare: rowWeights[r + 1]
+    });
+  }
+
+  return { cells, dividers };
+}
+
+/**
+ * Computes exact pixel cell rectangles for any of the 7 supported collage presets.
+ * Padding and gutter scale proportionally with canvas size relative to a 1000px short edge.
+ */
+export function computeCollageGridCells(
+  canvasW: number,
+  canvasH: number,
+  options: CollageLayoutOptions,
+  itemCount: number
+): CollageCellRect[] {
+  return computeCollageGeometry(canvasW, canvasH, options, itemCount).cells;
+}
+
+/**
+ * Computes interactive internal gutter divider segments for grids and hero strips.
+ */
+export function computeCollageDividers(
+  canvasW: number,
+  canvasH: number,
+  options: CollageLayoutOptions,
+  itemCount: number
+): CollageDivider[] {
+  return computeCollageGeometry(canvasW, canvasH, options, itemCount).dividers;
+}
+
+/**
+ * Hit-tests interactive collage dividers in canvas coordinates, guaranteeing at
+ * least `minHitBandCanvasPx` hit thickness even when `gutter === 0`.
+ */
+export function hitTestCollageDivider(
+  pt: { x: number; y: number },
+  dividers: readonly CollageDivider[],
+  minHitBandCanvasPx = COLLAGE_DIVIDER_MIN_HIT_BAND_PX
+): CollageDivider | null {
+  let best: CollageDivider | null = null;
+  let bestDist = Infinity;
+
+  for (const divider of dividers) {
+    const halfBand = Math.max(divider.gutter / 2, minHitBandCanvasPx / 2);
+    let dist = Infinity;
+    if (divider.orientation === "vertical") {
+      if (pt.y < divider.start || pt.y > divider.end) continue;
+      dist = Math.abs(pt.x - divider.x);
+    } else {
+      if (pt.x < divider.start || pt.x > divider.end) continue;
+      dist = Math.abs(pt.y - divider.y);
+    }
+    if (dist > halfBand) continue;
+
+    // Prioritize the primary hero divider when hovering near a T-junction
+    const isHeroPreferred = divider.kind === "hero" && best?.kind !== "hero";
+    const isBestHero = best?.kind === "hero" && divider.kind !== "hero";
+    if (isBestHero) continue;
+    if (isHeroPreferred || dist < bestDist) {
+      best = divider;
+      bestDist = dist;
+    }
+  }
+
+  return best;
+}
+
+function snapShareValue(
+  raw: number,
+  minVal: number,
+  maxVal: number,
+  centerTarget: number,
+  snapEnabled: boolean
+): number {
+  const clamped = clamp(raw, minVal, maxVal);
+  if (!snapEnabled) return clamped;
+
+  // Priority 1: center-split snap (equal split between adjacent tracks or 50/50 hero)
+  if (Math.abs(clamped - centerTarget) <= 0.02 && centerTarget >= minVal && centerTarget <= maxVal) {
+    return centerTarget;
+  }
+
+  // Priority 2: magnetic 5% increment snap
+  const nearestStep = Math.round(clamped / COLLAGE_DIVIDER_SNAP_STEP) * COLLAGE_DIVIDER_SNAP_STEP;
+  if (Math.abs(clamped - nearestStep) <= 0.012 && nearestStep >= minVal && nearestStep <= maxVal) {
+    return nearestStep;
+  }
+
+  return Math.round(clamped * 1000) / 1000;
+}
+
+/**
+ * Computes the next `CollageLayoutOptions` patch when dragging a divider to `pt`
+ * (in canvas coordinates). Enforces 12% minimum track share and supports 5% snap
+ * increments plus center-split snapping.
+ */
+export function applyCollageDividerDrag(
+  divider: CollageDivider,
+  pt: { x: number; y: number },
+  startWeights: readonly number[],
+  snapEnabled = true
+): Partial<CollageLayoutOptions> {
+  const coord = divider.orientation === "vertical" ? pt.x : pt.y;
+  const safeSpan = Math.max(1, divider.axisAvailableSpan);
+
+  if (divider.kind === "hero") {
+    const rawSplit = (coord - divider.axisOrigin - divider.gutter / 2) / safeSpan;
+    const snapped = snapShareValue(
+      rawSplit,
+      COLLAGE_MIN_TRACK_SHARE,
+      1 - COLLAGE_MIN_TRACK_SHARE,
+      0.5,
+      snapEnabled
+    );
+    return { heroSplit: normalizeHeroSplit(snapped) };
+  }
+
+  const normalizedStart = normalizeTrackWeights(startWeights, divider.trackCount);
+  const idx = clamp(divider.index, 0, Math.max(0, divider.trackCount - 2));
+  const pairSum = normalizedStart[idx] + normalizedStart[idx + 1];
+  const minTrack = Math.min(COLLAGE_MIN_TRACK_SHARE, pairSum / 2);
+
+  let prefixWeight = 0;
+  for (let i = 0; i < idx; i++) {
+    prefixWeight += normalizedStart[i];
+  }
+  const prefixPx = prefixWeight * safeSpan + idx * divider.gutter;
+  const rawBefore = (coord - divider.axisOrigin - prefixPx - divider.gutter / 2) / safeSpan;
+  const snappedBefore = snapShareValue(
+    rawBefore,
+    minTrack,
+    pairSum - minTrack,
+    pairSum / 2,
+    snapEnabled
+  );
+
+  const nextWeights = [...normalizedStart];
+  nextWeights[idx] = snappedBefore;
+  nextWeights[idx + 1] = Math.max(minTrack, pairSum - snappedBefore);
+  const finalWeights = normalizeTrackWeights(nextWeights, divider.trackCount);
+
+  return divider.kind === "col" ? { colWeights: finalWeights } : { rowWeights: finalWeights };
+}
+
+/**
+ * Returns the `CollageLayoutOptions` patch to reset a single divider's axis
+ * back to its default proportions.
+ */
+export function resetCollageDivider(divider: Pick<CollageDivider, "kind">): Partial<CollageLayoutOptions> {
+  if (divider.kind === "hero") {
+    return { heroSplit: undefined };
+  }
+  return divider.kind === "col" ? { colWeights: undefined } : { rowWeights: undefined };
 }
 
 /**
@@ -537,13 +982,134 @@ function drawCellImageAndCaption(
   }
 }
 
+function drawPreviewDividerHandle(
+  ctx: CanvasRenderingContext2D,
+  divider: CollageDivider,
+  isActive: boolean,
+  canvasW: number,
+  canvasH: number
+): void {
+  // Scale UI handle and readout relative to the canvas long edge so they stay
+  // crisp and readable when CSS fits tall 9:16 or wide 16:9 previews into the stage.
+  const uiScale = Math.max(canvasW, canvasH) / 1000;
+  const lineThickness = Math.max(3, Math.round((isActive ? 4.5 : 3.5) * uiScale));
+  const gripLen = Math.max(48, Math.round((isActive ? 86 : 74) * uiScale));
+  const gripThick = Math.max(10, Math.round((isActive ? 15 : 13) * uiScale));
+
+  ctx.save();
+
+  // Mint highlight line across the full gutter segment
+  ctx.fillStyle = isActive ? "rgba(112, 223, 185, 0.95)" : "rgba(112, 223, 185, 0.82)";
+  if (divider.orientation === "horizontal") {
+    const segLen = Math.max(1, divider.end - divider.start);
+    drawRoundedRectPath(
+      ctx,
+      divider.start,
+      divider.y - lineThickness / 2,
+      segLen,
+      lineThickness,
+      lineThickness / 2
+    );
+    ctx.fill();
+
+    // Centered rounded mint pill grip handle with subtle glow
+    const actualGripLen = Math.min(gripLen, Math.max(24, segLen * 0.6));
+    ctx.shadowColor = "rgba(112, 223, 185, 0.65)";
+    ctx.shadowBlur = Math.max(8, 14 * uiScale);
+    ctx.fillStyle = "#70dfb9";
+    drawRoundedRectPath(
+      ctx,
+      divider.x - actualGripLen / 2,
+      divider.y - gripThick / 2,
+      actualGripLen,
+      gripThick,
+      gripThick / 2
+    );
+    ctx.fill();
+  } else {
+    const segLen = Math.max(1, divider.end - divider.start);
+    drawRoundedRectPath(
+      ctx,
+      divider.x - lineThickness / 2,
+      divider.start,
+      lineThickness,
+      segLen,
+      lineThickness / 2
+    );
+    ctx.fill();
+
+    const actualGripLen = Math.min(gripLen, Math.max(24, segLen * 0.6));
+    ctx.shadowColor = "rgba(112, 223, 185, 0.65)";
+    ctx.shadowBlur = Math.max(8, 14 * uiScale);
+    ctx.fillStyle = "#70dfb9";
+    drawRoundedRectPath(
+      ctx,
+      divider.x - gripThick / 2,
+      divider.y - actualGripLen / 2,
+      gripThick,
+      actualGripLen,
+      gripThick / 2
+    );
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Floating dark readout pill (e.g. "↕ 68% / 32%" or "↔ 50% / 50%")
+  const beforePct = Math.round(divider.beforeShare * 100);
+  const afterPct = Math.round(divider.afterShare * 100);
+  const arrow = divider.orientation === "horizontal" ? "↕" : "↔";
+  const label = `${arrow} ${beforePct}% / ${afterPct}%`;
+
+  ctx.save();
+  const fontSize = Math.max(18, Math.round(23 * uiScale));
+  ctx.font = `600 ${fontSize}px 'DM Mono', monospace`;
+  const textW = ctx.measureText(label).width;
+  const padX = Math.max(14, Math.round(18 * uiScale));
+  const pillH = Math.max(36, Math.round(44 * uiScale));
+  const pillW = textW + padX * 2;
+  const margin = Math.max(12, Math.round(16 * uiScale));
+
+  let pillX: number;
+  let pillY: number;
+  if (divider.orientation === "horizontal") {
+    pillX = divider.end - pillW - Math.round(10 * uiScale);
+    pillY = divider.y - pillH - Math.max(12, Math.round(16 * uiScale));
+    if (pillY < margin) {
+      pillY = divider.y + Math.max(12, Math.round(16 * uiScale));
+    }
+  } else {
+    pillX = divider.x + Math.max(12, Math.round(16 * uiScale));
+    pillY = divider.y - pillH / 2;
+    if (pillX + pillW > canvasW - margin) {
+      pillX = divider.x - pillW - Math.max(12, Math.round(16 * uiScale));
+    }
+  }
+
+  pillX = clamp(pillX, margin, Math.max(margin, canvasW - pillW - margin));
+  pillY = clamp(pillY, margin, Math.max(margin, canvasH - pillH - margin));
+
+  drawRoundedRectPath(ctx, pillX, pillY, pillW, pillH, pillH / 2);
+  ctx.fillStyle = "rgba(13, 17, 23, 0.94)";
+  ctx.fill();
+  ctx.strokeStyle = isActive ? "rgba(112, 223, 185, 0.8)" : "rgba(112, 223, 185, 0.5)";
+  ctx.lineWidth = Math.max(2, 2.2 * uiScale);
+  ctx.stroke();
+
+  ctx.fillStyle = "#e9edf5";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label, pillX + pillW / 2, pillY + pillH / 2 + 1);
+  ctx.restore();
+}
+
 export function renderCollagePreviewToCanvas(
   canvas: HTMLCanvasElement,
   items: readonly CollageItemMeta[],
   options: CollageLayoutOptions,
   getProxySource: (item: CollageItemMeta) => { source: CanvasImageSource; width: number; height: number } | null,
   selectedIndex = -1,
-  dragTargetIndex = -1
+  dragTargetIndex = -1,
+  dividerOverlay?: CollagePreviewDividerOverlay
 ): CollageCellRect[] {
   const { width, height } = computeCollageCanvasDimensions(
     options.aspectRatio,
@@ -562,7 +1128,7 @@ export function renderCollagePreviewToCanvas(
   ctx.fillRect(0, 0, width, height);
 
   const scaleFactor = Math.min(width, height) / 1000;
-  const cells = computeCollageGridCells(width, height, options, items.length);
+  const { cells, dividers } = computeCollageGeometry(width, height, options, items.length);
 
   for (const cell of cells) {
     const item = items[cell.index];
@@ -586,6 +1152,20 @@ export function renderCollagePreviewToCanvas(
       ctx.lineWidth = Math.max(2, 3 * scaleFactor);
       ctx.stroke();
       ctx.restore();
+    }
+  }
+
+  const highlightId = dividerOverlay?.activeId ?? dividerOverlay?.hoveredId ?? null;
+  if (highlightId) {
+    const targetDivider = dividers.find(d => d.id === highlightId);
+    if (targetDivider) {
+      drawPreviewDividerHandle(
+        ctx,
+        targetDivider,
+        dividerOverlay?.activeId === targetDivider.id,
+        width,
+        height
+      );
     }
   }
 

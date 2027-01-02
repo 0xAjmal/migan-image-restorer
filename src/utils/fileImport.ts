@@ -99,6 +99,24 @@ export interface FileLike {
   type: string;
 }
 
+export const MAX_DROP_DIRECTORY_DEPTH = 10;
+export const MAX_DROP_FILES = 2000;
+
+const HIDDEN_OS_METADATA_BASENAMES: ReadonlySet<string> = new Set([
+  ".ds_store",
+  "thumbs.db",
+  "desktop.ini"
+]);
+
+export function isHiddenOsMetadataFile(name: string): boolean {
+  const normalized = name.trim().replace(/\\/g, "/");
+  const baseName = normalized.slice(normalized.lastIndexOf("/") + 1).toLowerCase();
+  if (!baseName) return false;
+  if (HIDDEN_OS_METADATA_BASENAMES.has(baseName)) return true;
+  if (baseName.startsWith("._")) return true;
+  return false;
+}
+
 function getFileExtension(name: string): string {
   const extMatch = name.trim().toLowerCase().match(/\.([a-z0-9]+)$/);
   return extMatch?.[1] ?? "";
@@ -120,6 +138,10 @@ export function getCameraRawLabel(file: FileLike): string {
 }
 
 export function classifyImageFile(file: FileLike): ImageImportKind | null {
+  if (isHiddenOsMetadataFile(file.name)) {
+    return null;
+  }
+
   const normalizedMime = normalizeImageMimeType(file.type);
   const ext = getFileExtension(file.name);
 
@@ -306,6 +328,201 @@ export function resolveImageFormatLabel(file: FileLike): string {
   return (subtype || "IMAGE").toUpperCase();
 }
 
+export interface FileSystemEntryLike {
+  readonly isFile: boolean;
+  readonly isDirectory: boolean;
+  readonly name: string;
+}
+
+export interface FileSystemFileEntryLike extends FileSystemEntryLike {
+  readonly isFile: true;
+  readonly isDirectory: false;
+  file(
+    successCallback: (file: File) => void,
+    errorCallback?: (error: unknown) => void
+  ): void;
+}
+
+export interface FileSystemDirectoryReaderLike {
+  readEntries(
+    successCallback: (entries: FileSystemEntryLike[]) => void,
+    errorCallback?: (error: unknown) => void
+  ): void;
+}
+
+export interface FileSystemDirectoryEntryLike extends FileSystemEntryLike {
+  readonly isFile: false;
+  readonly isDirectory: true;
+  createReader(): FileSystemDirectoryReaderLike;
+}
+
+export interface DataTransferItemLike {
+  readonly kind?: string;
+  webkitGetAsEntry?: () => FileSystemEntryLike | null;
+}
+
+export interface DataTransferLike {
+  readonly files?: FileList | readonly File[] | null;
+  readonly items?: ArrayLike<DataTransferItemLike> | null;
+}
+
+export interface ExtractDroppedFilesOptions {
+  maxDepth?: number;
+  maxFiles?: number;
+}
+
+export interface ExtractedDroppedFiles {
+  files: File[];
+  fromDirectory: boolean;
+  truncated: boolean;
+}
+
+function isFileEntry(entry: FileSystemEntryLike): entry is FileSystemFileEntryLike {
+  return entry.isFile === true && typeof (entry as Partial<FileSystemFileEntryLike>).file === "function";
+}
+
+function isDirectoryEntry(entry: FileSystemEntryLike): entry is FileSystemDirectoryEntryLike {
+  return (
+    entry.isDirectory === true &&
+    typeof (entry as Partial<FileSystemDirectoryEntryLike>).createReader === "function"
+  );
+}
+
+function readFileEntry(entry: FileSystemFileEntryLike): Promise<File | null> {
+  return new Promise(resolve => {
+    try {
+      entry.file(
+        file => resolve(file),
+        () => resolve(null)
+      );
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function readAllDirectoryEntries(
+  dirEntry: FileSystemDirectoryEntryLike
+): Promise<FileSystemEntryLike[]> {
+  const entries: FileSystemEntryLike[] = [];
+  let reader: FileSystemDirectoryReaderLike;
+  try {
+    reader = dirEntry.createReader();
+  } catch {
+    return entries;
+  }
+
+  while (true) {
+    const batch = await new Promise<FileSystemEntryLike[]>(resolve => {
+      try {
+        reader.readEntries(
+          results => resolve(Array.from(results)),
+          () => resolve([])
+        );
+      } catch {
+        resolve([]);
+      }
+    });
+    if (batch.length === 0) break;
+    entries.push(...batch);
+  }
+
+  return entries;
+}
+
+export async function extractDroppedFiles(
+  dataTransfer: DataTransferLike | null | undefined,
+  options: ExtractDroppedFilesOptions = {}
+): Promise<ExtractedDroppedFiles> {
+  if (!dataTransfer) {
+    return { files: [], fromDirectory: false, truncated: false };
+  }
+
+  const maxDepth = Math.max(0, Math.floor(options.maxDepth ?? MAX_DROP_DIRECTORY_DEPTH));
+  const maxFiles = Math.max(1, Math.floor(options.maxFiles ?? MAX_DROP_FILES));
+
+  // Snapshot synchronously before the browser clears DataTransfer after the drop event returns.
+  const fallbackFiles = dataTransfer.files ? Array.from(dataTransfer.files) : [];
+  const rootEntries: FileSystemEntryLike[] = [];
+
+  if (dataTransfer.items && dataTransfer.items.length > 0) {
+    for (let i = 0; i < dataTransfer.items.length; i += 1) {
+      const item = dataTransfer.items[i];
+      if (!item) continue;
+      if (item.kind !== undefined && item.kind !== "file") continue;
+      if (typeof item.webkitGetAsEntry !== "function") continue;
+      try {
+        const entry = item.webkitGetAsEntry();
+        if (entry) {
+          rootEntries.push(entry);
+        }
+      } catch {
+        // Ignore individual entry lookup failures and continue.
+      }
+    }
+  }
+
+  if (rootEntries.length === 0) {
+    const truncated = fallbackFiles.length > maxFiles;
+    return {
+      files: truncated ? fallbackFiles.slice(0, maxFiles) : fallbackFiles,
+      fromDirectory: false,
+      truncated
+    };
+  }
+
+  const files: File[] = [];
+  let fromDirectory = false;
+  let truncated = false;
+
+  async function traverse(entry: FileSystemEntryLike, depth: number): Promise<void> {
+    if (files.length >= maxFiles) {
+      truncated = true;
+      return;
+    }
+
+    if (isFileEntry(entry)) {
+      const file = await readFileEntry(entry);
+      if (!file) return;
+      if (files.length >= maxFiles) {
+        truncated = true;
+        return;
+      }
+      files.push(file);
+      return;
+    }
+
+    if (isDirectoryEntry(entry)) {
+      fromDirectory = true;
+      if (entry.name === "__MACOSX") {
+        return;
+      }
+      if (depth >= maxDepth) {
+        truncated = true;
+        return;
+      }
+      const children = await readAllDirectoryEntries(entry);
+      for (const child of children) {
+        if (files.length >= maxFiles) {
+          truncated = true;
+          return;
+        }
+        await traverse(child, depth + 1);
+      }
+    }
+  }
+
+  for (const entry of rootEntries) {
+    if (files.length >= maxFiles) {
+      truncated = true;
+      break;
+    }
+    await traverse(entry, 0);
+  }
+
+  return { files, fromDirectory, truncated };
+}
+
 export type DropRouteResult =
   | { action: "ignore" }
   | { action: "blocked"; message: string }
@@ -316,13 +533,17 @@ export type DropRouteResult =
 export interface DropRouteOptions {
   busy: boolean;
   batchRunning: boolean;
+  fromDirectory?: boolean;
 }
 
 export function routeDroppedFiles(
   fileList: FileList | readonly File[] | null | undefined,
   options: DropRouteOptions
 ): DropRouteResult {
-  if (!fileList || fileList.length === 0) {
+  const fromDirectory = Boolean(options.fromDirectory);
+  const hasFiles = Boolean(fileList && fileList.length > 0);
+
+  if (!hasFiles && !fromDirectory) {
     return { action: "ignore" };
   }
 
@@ -335,8 +556,16 @@ export function routeDroppedFiles(
     };
   }
 
-  const files = Array.from(fileList);
-  if (files.length === 1) {
+  const files = fileList ? Array.from(fileList) : [];
+  if (files.length === 0) {
+    return {
+      action: "unsupported",
+      message:
+        "No supported images were found in the dropped folder (PNG, JPG, WebP, BMP, RAW, TIFF, or SVG)."
+    };
+  }
+
+  if (files.length === 1 && !fromDirectory) {
     return { action: "open-single", file: files[0] };
   }
 
@@ -346,8 +575,9 @@ export function routeDroppedFiles(
   if (validImages.length === 0) {
     return {
       action: "unsupported",
-      message:
-        "Please drop supported image files (PNG, JPG, WebP, BMP, RAW, TIFF, or SVG) or a .kroma project archive."
+      message: fromDirectory
+        ? "No supported images were found in the dropped folder (PNG, JPG, WebP, BMP, RAW, TIFF, or SVG)."
+        : "Please drop supported image files (PNG, JPG, WebP, BMP, RAW, TIFF, or SVG) or a .kroma project archive."
     };
   }
 
