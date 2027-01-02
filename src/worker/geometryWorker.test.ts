@@ -479,4 +479,76 @@ describe("geometryWorker cached source & projective warp protocol", () => {
       }
     }
   });
+
+  it("applies radial distortion, chromatic aberration, and optical vignette in a single worker warp pass", () => {
+    const responses: Array<{ msg: GeometryWorkerResponse; transfer?: Transferable[] }> = [];
+    const handler = createGeometryWorkerHandler((msg, transfer) => {
+      responses.push({ msg, transfer });
+    });
+
+    const w = 64;
+    const h = 48;
+    const rgba = makeTestRgba(w, h);
+    dispatchMessage(handler, {
+      type: "setSourceImage",
+      slot: "preview",
+      sourceKey: "preview:lens:64x48",
+      imageRgba: rgba.slice().buffer,
+      width: w,
+      height: h
+    });
+
+    const lens = {
+      distortion: 42,
+      edgeCurvature: -18,
+      caRedCyan: 35,
+      caBlueYellow: -25,
+      vignette: 50
+    };
+
+    const composed = composeGeometryHomography(w, h, {
+      straightenDeg: 0,
+      verticalKeystone: 0,
+      horizontalKeystone: 0,
+      dewarpEnabled: false,
+      dewarpQuad: null,
+      edgeFill: "auto-crop",
+      lens
+    });
+
+    const dirtyRecycle = new Uint8ClampedArray(composed.outWidth * composed.outHeight * 4).fill(180);
+    const recycleRef = dirtyRecycle.buffer;
+
+    dispatchMessage(handler, {
+      type: "warp",
+      requestId: 777,
+      slot: "preview",
+      sourceKey: "preview:lens:64x48",
+      dstToSrc: composed.dstToSrc,
+      outWidth: composed.outWidth,
+      outHeight: composed.outHeight,
+      lens,
+      recycleBuffer: recycleRef
+    });
+
+    expect(responses).toHaveLength(1);
+    const res = responses[0];
+    expect(res.msg.type).toBe("warpResult");
+    if (res.msg.type === "warpResult") {
+      expect(res.msg.requestId).toBe(777);
+      expect(res.msg.rgba).toBe(recycleRef);
+      expect(res.transfer).toEqual([recycleRef]);
+      const expected = warpPerspectiveRgba(
+        rgba,
+        w,
+        h,
+        composed.dstToSrc,
+        composed.outWidth,
+        composed.outHeight,
+        undefined,
+        lens
+      );
+      expect(new Uint8ClampedArray(res.msg.rgba)).toEqual(expected);
+    }
+  });
 });

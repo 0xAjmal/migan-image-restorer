@@ -21,6 +21,7 @@ import {
   resolveBeforeAfterShortcut,
   resolveBrushShortcut,
   resolveCropShortcut,
+  resolveEditCompareShortcut,
   resolveHelpShortcut,
   resolveOverlayKeyboardAction,
   resolveToolShortcut,
@@ -29,6 +30,9 @@ import {
   sanitizeSingleKeyShortcutMode,
   saveSingleKeyShortcutMode,
   SINGLE_KEY_SHORTCUT_MODE_STORAGE_KEY,
+  toggleBeforeEditCompareMode,
+  toggleLiveEditCompareMode,
+  cycleLiveEditCompareLayout,
   TOOL_SHORTCUT_KEYS,
   type ExportShortcutContext,
   type ShortcutStorageLike,
@@ -316,6 +320,66 @@ describe("resolveBeforeAfterShortcut", () => {
     expect(resolveBeforeAfterShortcut({ key: "\\" }, "off")).toBe(false);
     expect(resolveBeforeAfterShortcut({ key: "\\", code: "Backslash", altKey: true, shiftKey: true }, "off")).toBe(false);
     expect(resolveBeforeAfterShortcut({ key: "|", code: "Backslash", altKey: true, shiftKey: true }, "off")).toBe(false);
+  });
+});
+
+describe("resolveEditCompareShortcut", () => {
+  it("resolves Y and Shift+Y in single mode while rejecting Ctrl/Cmd/Alt modifiers", () => {
+    expect(resolveEditCompareShortcut({ key: "y" })).toBe("toggle-live");
+    expect(resolveEditCompareShortcut({ key: "y" }, "single")).toBe("toggle-live");
+    expect(resolveEditCompareShortcut({ key: "Y", shiftKey: true }, "single")).toBe("cycle-layout");
+    expect(resolveEditCompareShortcut({ key: "y", shiftKey: true }, "single")).toBe("cycle-layout");
+
+    // Ctrl+Y and Cmd+Y must stay reserved for Redo
+    expect(resolveEditCompareShortcut({ key: "y", ctrlKey: true }, "single")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "y", metaKey: true }, "single")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "Y", ctrlKey: true, shiftKey: true }, "single")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "Y", metaKey: true, shiftKey: true }, "single")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "y", altKey: true }, "single")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "x" }, "single")).toBeNull();
+  });
+
+  it("requires Alt+Shift in alt-shift mode and supports KeyY code fallback", () => {
+    expect(resolveEditCompareShortcut({ key: "y", code: "KeyY" }, "alt-shift")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "Y", code: "KeyY", shiftKey: true }, "alt-shift")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "y", code: "KeyY", altKey: true }, "alt-shift")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "y", code: "KeyY", altKey: true, shiftKey: true, ctrlKey: true }, "alt-shift")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "y", code: "KeyY", altKey: true, shiftKey: true, metaKey: true }, "alt-shift")).toBeNull();
+
+    expect(resolveEditCompareShortcut({ key: "Y", altKey: true, shiftKey: true }, "alt-shift")).toBe("toggle-live");
+    expect(resolveEditCompareShortcut({ key: "Á", code: "KeyY", altKey: true, shiftKey: true }, "alt-shift")).toBe("toggle-live");
+    expect(resolveEditCompareShortcut({ key: "a", code: "KeyA", altKey: true, shiftKey: true }, "alt-shift")).toBeNull();
+  });
+
+  it("blocks Y and Shift+Y shortcuts in off mode", () => {
+    expect(resolveEditCompareShortcut({ key: "y" }, "off")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "Y", shiftKey: true }, "off")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "Y", code: "KeyY", altKey: true, shiftKey: true }, "off")).toBeNull();
+  });
+});
+
+describe("Edit compare mode transitions", () => {
+  it("toggles live comparison mode on and off while remembering the last live layout", () => {
+    expect(toggleLiveEditCompareMode("off", "split")).toBe("split");
+    expect(toggleLiveEditCompareMode("off", "side")).toBe("side");
+    expect(toggleLiveEditCompareMode("before", "side")).toBe("side");
+    expect(toggleLiveEditCompareMode("split", "split")).toBe("off");
+    expect(toggleLiveEditCompareMode("side", "side")).toBe("off");
+  });
+
+  it("cycles between split and side-by-side layouts", () => {
+    expect(cycleLiveEditCompareLayout("off")).toBe("side");
+    expect(cycleLiveEditCompareLayout("before")).toBe("side");
+    expect(cycleLiveEditCompareLayout("split")).toBe("side");
+    expect(cycleLiveEditCompareLayout("side")).toBe("split");
+  });
+
+  it("toggles full-frame before mode and restores prior non-before mode", () => {
+    expect(toggleBeforeEditCompareMode("off", "off")).toBe("before");
+    expect(toggleBeforeEditCompareMode("split", "split")).toBe("before");
+    expect(toggleBeforeEditCompareMode("before", "off")).toBe("off");
+    expect(toggleBeforeEditCompareMode("before", "split")).toBe("split");
+    expect(toggleBeforeEditCompareMode("before", "side")).toBe("side");
   });
 });
 

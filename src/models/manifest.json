@@ -59,22 +59,86 @@
     "url": "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model_q4f16.onnx",
     "sha256": "eca72971aea64216d767c70c534160de53b5435b588d362bac6dbd5a73f9bf1e"
   },
-  "dl2TextEncoder": {
-    "localFile": "text_encoder.onnx",
-    "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/7696423b40c88f18f19a224c59c077107deabc0e/text_encoder.onnx",
-    "sha256": "a713d2bc1c3388de451030cd7df003019ab1ae2b19d50bbec4ed48cce6fddba8",
-    "remoteOnly": true
+  "minit2i": {
+    "remoteOnly": true,
+    "assets": [
+      {
+        "id": "graph",
+        "localFile": "minit2i.onnx",
+        "url": "https://huggingface.co/cfahlgren1/MiniT2I-B-16-MF-compact-webgpu-int8/resolve/cfdc0d1ed60ac43d922b7ba8da4f365dd8579feb/minit2i.onnx",
+        "sha256": "0e8dc9f96ce8fdb8aa484d5f99576b18a2e6677c4b5a80ce8c20ce9eadfe251f",
+        "maxBytes": 2336435,
+        "label": "MiniT2I-B-16-MF Graph (~2.3 MB)"
+      },
+      {
+        "id": "weights",
+        "localFile": "minit2i.onnx.data",
+        "url": "https://huggingface.co/cfahlgren1/MiniT2I-B-16-MF-compact-webgpu-int8/resolve/cfdc0d1ed60ac43d922b7ba8da4f365dd8579feb/minit2i.onnx.data",
+        "sha256": "ad297f126bb08e3b6c5a2f9240f85c97216ac5d83cfc775bcf00cba5973ab38e",
+        "maxBytes": 310480256,
+        "label": "MiniT2I INT8 Weights (~310.5 MB)"
+      },
+      {
+        "id": "vocab",
+        "localFile": "minit2i_vocab.json",
+        "url": "https://huggingface.co/cfahlgren1/MiniT2I-B-16-MF-compact-webgpu-int8/resolve/cfdc0d1ed60ac43d922b7ba8da4f365dd8579feb/vocab.json",
+        "sha256": "8148978e0f4b4b45e67404b98f7ae4a8b10209d55c38e51a53510439418d500b",
+        "maxBytes": 1136194,
+        "label": "FLAN-T5 SentencePiece Vocab (~1.1 MB)"
+      }
+    ]
   },
-  "dl2Transformer": {
-    "localFile": "transformer.onnx",
-    "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/7696423b40c88f18f19a224c59c077107deabc0e/transformer.onnx",
-    "sha256": "e4b4703f5d3ed96ffeb518b2ecfe3777ad88306d64ef65edbe5f49bae640f718",
-    "remoteOnly": true
-  },
-  "dl2VaeDecoder": {
-    "localFile": "taef2_decoder_fp16.onnx",
-    "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/7696423b40c88f18f19a224c59c077107deabc0e/taef2_decoder_fp16.onnx",
-    "sha256": "80aafd1389bf32d9e71dd44ef9ea4aeafccf3a26c8c5a5f883890827a6361356",
-    "remoteOnly": true
+  "dreamlite2": {
+    "remoteOnly": true,
+    "assets": [
+      {
+        "id": "textEncoderGraph",
+        "localFile": "text_encoder.onnx",
+        "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/7696423b40c88f18f19a224c59c077107deabc0e/text_encoder.onnx",
+        "sha256": "a713d2bc1c3388de451030cd7df003019ab1ae2b19d50bbec4ed48cce6fddba8",
+        "maxBytes": 5916245,
+        "label": "DreamLite2 Text Encoder Graph (~5.9 MB)"
+      },
+      {
+        "id": "textEncoderWeights",
+        "localFile": "text_encoder.onnx.data",
+        "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/7696423b40c88f18f19a224c59c077107deabc0e/text_encoder.onnx.data",
+        "sha256": "b07ed391f05f5afa28f462388db1ad7914ce00a5e89d952e0f3c4d02586c0bd4",
+        "maxBytes": 401523824,
+        "label": "Qwen3.5-0.8B GPTQ INT4 Weights (~401.5 MB)"
+      },
+      {
+        "id": "transformerGraph",
+        "localFile": "transformer.onnx",
+        "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/7696423b40c88f18f19a224c59c077107deabc0e/transformer.onnx",
+        "sha256": "e4b4703f5d3ed96ffeb518b2ecfe3777ad88306d64ef65edbe5f49bae640f718",
+        "maxBytes": 2062974,
+        "label": "DreamLite2 DiT Graph (~2.1 MB)"
+      },
+      {
+        "id": "transformerWeights",
+        "localFile": "transformer.onnx.data",
+        "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/7696423b40c88f18f19a224c59c077107deabc0e/transformer.onnx.data",
+        "sha256": "20ddb3fedf812786e6896cc92c3f214e80c37d5487f36fe184b6afb144e1eb00",
+        "maxBytes": 310560768,
+        "label": "DreamLite2 0.39B DiT GPTQ INT4 (~310.6 MB)"
+      },
+      {
+        "id": "vaeDecoder",
+        "localFile": "taef2_decoder_fp16.onnx",
+        "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/7696423b40c88f18f19a224c59c077107deabc0e/taef2_decoder_fp16.onnx",
+        "sha256": "80aafd1389bf32d9e71dd44ef9ea4aeafccf3a26c8c5a5f883890827a6361356",
+        "maxBytes": 2710714,
+        "label": "TAEF2 Decoder FP16 (~2.7 MB)"
+      },
+      {
+        "id": "tokenizer",
+        "localFile": "dl2_tokenizer.json",
+        "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/7696423b40c88f18f19a224c59c077107deabc0e/tokenizer.json",
+        "sha256": "40898f8a68946c9e919f620d34f5da5a3240de1af9d034416c4a4771416061f0",
+        "maxBytes": 3772861,
+        "label": "Qwen3.5 English Tokenizer (~3.8 MB)"
+      }
+    ]
   }
 }
