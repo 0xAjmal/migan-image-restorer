@@ -7,7 +7,7 @@ const COARSE_MIN_TARGET_PX = 28;
 
 const REQUIRED_TOKEN_SELECTORS = [
   { selector: ".generate-history-remove", props: ["width", "height", "min-width", "min-height"] },
-  { selector: ".collage-tray-remove", props: ["width", "height", "min-width", "min-height"] },
+  { selector: ".collage-tray-action-btn", props: ["width", "height", "min-width", "min-height"] },
   { selector: ".unit-toggle button", props: ["min-width", "min-height"] },
   { selector: ".cutout-canvas-tab", props: ["min-height"] },
   { selector: ".local-mask-btn", props: ["min-height"] },

@@ -66,13 +66,67 @@ function configureOrt(): void {
   ortConfigured = true;
 }
 
+export interface VerifiedAssetEntry {
+  sha256: string;
+  byteLength: number;
+}
+
 export const GENERATE_DOWNLOAD_TIMEOUT_MS = 120_000;
 
 let latestGenerateRequestId = 0;
 const cancelledRequestIds = new Set<number>();
-const activeDownloadControllers = new Map<number, AbortController>();
-const verifiedUrlsInSession = new Set<string>();
+const activeBatchControllers = new Map<number, Set<AbortController>>();
+const verifiedUrlsInSession = new Map<string, VerifiedAssetEntry>();
 let commandQueue: Promise<void> = Promise.resolve();
+
+export function clearVerifiedSessionCacheForTesting(): void {
+  verifiedUrlsInSession.clear();
+}
+
+export function getVerifiedSessionEntryForTesting(url: string): VerifiedAssetEntry | undefined {
+  return verifiedUrlsInSession.get(url);
+}
+
+export async function resetWorkerStateForTesting(activeRequestId = 1): Promise<void> {
+  verifiedUrlsInSession.clear();
+  cancelledRequestIds.clear();
+  activeBatchControllers.clear();
+  latestGenerateRequestId = activeRequestId;
+  minit2iTokenizer = null;
+  minit2iWebGpuFailed = false;
+  dl2Tokenizer = null;
+  dl2TeWebGpuFailed = false;
+  dl2DitWebGpuFailed = false;
+  dl2VaeWebGpuFailed = false;
+  await releaseDl2Sessions();
+  await releaseMiniT2iSession();
+}
+
+function registerBatchController(requestId: number, controller: AbortController): void {
+  let set = activeBatchControllers.get(requestId);
+  if (!set) {
+    set = new Set<AbortController>();
+    activeBatchControllers.set(requestId, set);
+  }
+  set.add(controller);
+}
+
+function unregisterBatchController(requestId: number, controller: AbortController): void {
+  const set = activeBatchControllers.get(requestId);
+  if (!set) return;
+  set.delete(controller);
+  if (set.size === 0) {
+    activeBatchControllers.delete(requestId);
+  }
+}
+
+function abortActiveBatches(requestId: number): void {
+  const set = activeBatchControllers.get(requestId);
+  if (!set) return;
+  for (const controller of set) {
+    controller.abort();
+  }
+}
 
 export function createSerialCommandQueue() {
   let tail: Promise<void> = Promise.resolve();
@@ -132,6 +186,7 @@ function isCancelled(requestId: number): boolean {
 
 function clearCancelledId(requestId: number): void {
   cancelledRequestIds.delete(requestId);
+  activeBatchControllers.delete(requestId);
 }
 
 function postProgress(
@@ -238,6 +293,162 @@ export function isDegenerateImage(
   return max - min < 0.08 || std < 0.025;
 }
 
+export interface DownloadProgressTracker {
+  registerAsset(assetKey: string, label: string, expectedBytes: number): void;
+  updateAssetTotal(assetKey: string, expectedBytes: number): void;
+  updateAssetLoaded(assetKey: string, loadedBytes: number): void;
+  completeAsset(assetKey: string, finalBytes: number): void;
+}
+
+export interface DownloadProgressTrackerOptions {
+  emit: (message: string, pct: number | null) => void;
+  now?: () => number;
+  unknownLengthThrottleMs?: number;
+}
+
+const DEFAULT_UNKNOWN_LENGTH_THROTTLE_MS = 100;
+
+/**
+ * Aggregates download progress across concurrent asset streams for a load phase
+ * and throttles progress notifications to at most one emission per integer
+ * percentage step (<= 101 messages for 0..100%), or once per 100 ms when total
+ * byte length is unknown.
+ */
+export function createDownloadProgressTracker(
+  options: DownloadProgressTrackerOptions
+): DownloadProgressTracker {
+  const now = options.now ?? (() => performance.now());
+  const throttleMs = options.unknownLengthThrottleMs ?? DEFAULT_UNKNOWN_LENGTH_THROTTLE_MS;
+
+  const assets = new Map<string, { label: string; loaded: number; expected: number }>();
+  let lastEmittedPct: number | null = null;
+  let lastUnknownEmitAt: number | null = null;
+
+  const formatMessage = (activeLabel: string, pct: number | null): string => {
+    const base =
+      assets.size <= 1 ? `Downloading ${activeLabel}` : `Downloading model assets`;
+    if (pct === null) {
+      return `${base}...`;
+    }
+    return `${base} (${pct}%)`;
+  };
+
+  const maybeEmit = (activeLabel: string, forceInitial = false): void => {
+    let totalLoaded = 0;
+    let totalExpected = 0;
+    let allTotalsKnown = assets.size > 0;
+
+    for (const entry of assets.values()) {
+      totalLoaded += entry.loaded;
+      if (entry.expected > 0) {
+        totalExpected += entry.expected;
+      } else {
+        allTotalsKnown = false;
+      }
+    }
+
+    if (allTotalsKnown && totalExpected > 0) {
+      const pct = Math.min(100, Math.max(0, Math.round((totalLoaded / totalExpected) * 100)));
+      if (lastEmittedPct === null) {
+        lastEmittedPct = pct;
+        options.emit(formatMessage(activeLabel, pct), pct);
+      } else if (pct > lastEmittedPct) {
+        lastEmittedPct = pct;
+        options.emit(formatMessage(activeLabel, pct), pct);
+      }
+      return;
+    }
+
+    const currentTime = now();
+    if (
+      forceInitial ||
+      lastUnknownEmitAt === null ||
+      currentTime - lastUnknownEmitAt >= throttleMs
+    ) {
+      lastUnknownEmitAt = currentTime;
+      options.emit(formatMessage(activeLabel, null), null);
+    }
+  };
+
+  return {
+    registerAsset(assetKey: string, label: string, expectedBytes: number): void {
+      const safeExpected =
+        Number.isFinite(expectedBytes) && expectedBytes > 0 ? expectedBytes : 0;
+      const wasEmpty = assets.size === 0;
+      assets.set(assetKey, { label, loaded: 0, expected: safeExpected });
+      if (wasEmpty) {
+        maybeEmit(label, true);
+      }
+    },
+
+    updateAssetTotal(assetKey: string, expectedBytes: number): void {
+      const entry = assets.get(assetKey);
+      if (!entry) return;
+      if (Number.isFinite(expectedBytes) && expectedBytes > 0) {
+        entry.expected = expectedBytes;
+      }
+    },
+
+    updateAssetLoaded(assetKey: string, loadedBytes: number): void {
+      const entry = assets.get(assetKey);
+      if (!entry) return;
+      if (loadedBytes > entry.loaded) {
+        entry.loaded = loadedBytes;
+      }
+      maybeEmit(entry.label);
+    },
+
+    completeAsset(assetKey: string, finalBytes: number): void {
+      const entry = assets.get(assetKey);
+      if (!entry) return;
+      if (finalBytes > 0) {
+        entry.loaded = finalBytes;
+        entry.expected = finalBytes;
+      }
+      maybeEmit(entry.label);
+    }
+  };
+}
+
+/**
+ * Runs a batch of concurrent async tasks with a shared AbortController so that
+ * an AbortError, cancellation, or failure in any task cancels all sibling tasks
+ * cleanly before rethrowing.
+ */
+export async function runConcurrentBatch<T extends readonly unknown[]>(
+  requestId: number | null,
+  runTasks: (signal: AbortSignal) => { [K in keyof T]: Promise<T[K]> }
+): Promise<T> {
+  const controller = new AbortController();
+  if (requestId !== null) {
+    registerBatchController(requestId, controller);
+  }
+  try {
+    const rawPromises = runTasks(controller.signal);
+    const wrappedPromises = rawPromises.map((promise) =>
+      promise.catch((err) => {
+        if (!controller.signal.aborted) {
+          controller.abort();
+        }
+        throw err;
+      })
+    );
+    try {
+      return (await Promise.all(wrappedPromises)) as unknown as T;
+    } catch (firstErr) {
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
+      await Promise.allSettled(wrappedPromises);
+      throw firstErr;
+    }
+  } finally {
+    if (requestId !== null) {
+      unregisterBatchController(requestId, controller);
+    }
+  }
+}
+
 /**
  * Reads a streaming Fetch Response into a single contiguous Uint8Array while
  * minimizing transient peak memory and enforcing a hard byte cap.
@@ -255,23 +466,25 @@ export async function readStreamedResponseBytes(
   signal?: AbortSignal
 ): Promise<Uint8Array<ArrayBuffer>> {
   const hasByteCap = Number.isFinite(maxBytes);
+  const isAborted = (): boolean => shouldAbort() || Boolean(signal?.aborted);
 
   if (!res.body) {
-    if (shouldAbort() || signal?.aborted) {
+    if (isAborted()) {
       throw new DOMException("Generation cancelled", "AbortError");
     }
-    const buf = new Uint8Array(await res.arrayBuffer());
-    if (shouldAbort() || signal?.aborted) {
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (isAborted()) {
       throw new DOMException("Generation cancelled", "AbortError");
     }
-    if (hasByteCap && buf.byteLength > maxBytes) {
-      throw new Error(`Download exceeds maximum allowed size (${buf.byteLength} > ${maxBytes} bytes)`);
+    if (hasByteCap && bytes.byteLength > maxBytes) {
+      throw new Error(`Download exceeds maximum allowed size (${bytes.byteLength} > ${maxBytes} bytes)`);
     }
-    return buf;
+    onProgress?.(bytes.byteLength, expectedLength);
+    return bytes;
   }
 
   const reader = res.body.getReader();
-  const onAbort = () => {
+  const onSignalAbort = (): void => {
     void reader.cancel().catch(() => undefined);
   };
   if (signal) {
@@ -279,7 +492,7 @@ export async function readStreamedResponseBytes(
       await reader.cancel().catch(() => undefined);
       throw new DOMException("Generation cancelled", "AbortError");
     }
-    signal.addEventListener("abort", onAbort, { once: true });
+    signal.addEventListener("abort", onSignalAbort, { once: true });
   }
 
   const canPrealloc =
@@ -295,14 +508,14 @@ export async function readStreamedResponseBytes(
 
   try {
     while (true) {
-      if (shouldAbort() || signal?.aborted) {
+      if (isAborted()) {
         await reader.cancel().catch(() => undefined);
         prealloc = null;
         overflowChunks.length = 0;
         throw new DOMException("Generation cancelled", "AbortError");
       }
       const { done, value } = await reader.read();
-      if (shouldAbort() || signal?.aborted) {
+      if (isAborted()) {
         await reader.cancel().catch(() => undefined);
         prealloc = null;
         overflowChunks.length = 0;
@@ -335,7 +548,7 @@ export async function readStreamedResponseBytes(
       onProgress?.(loaded, expectedLength);
     }
   } finally {
-    signal?.removeEventListener("abort", onAbort);
+    signal?.removeEventListener("abort", onSignalAbort);
   }
 
   if (prealloc) {
@@ -354,17 +567,25 @@ export async function readStreamedResponseBytes(
   return out;
 }
 
+export interface FetchAndCacheAssetOptions {
+  allowSessionVerifiedSkip?: boolean;
+  progressTracker?: DownloadProgressTracker;
+  signal?: AbortSignal;
+  shouldAbort?: () => boolean;
+  timeoutMs?: number;
+}
+
 export async function fetchAndCacheAsset(
   asset: BinaryAsset,
   requestId: number,
-  options?: {
-    allowSessionVerifiedSkip?: boolean;
-    timeoutMs?: number;
-    shouldAbort?: () => boolean;
-  }
+  options?: FetchAndCacheAssetOptions
 ): Promise<ArrayBuffer> {
-  const shouldAbort = options?.shouldAbort ?? (() => isCancelled(requestId));
-  if (shouldAbort()) {
+  const expectedSha256 = asset.sha256.toLowerCase();
+  const checkAbort = (): boolean =>
+    Boolean(options?.signal?.aborted) ||
+    (options?.shouldAbort ? options.shouldAbort() : isCancelled(requestId));
+
+  if (checkAbort()) {
     throw new DOMException("Generation cancelled", "AbortError");
   }
 
@@ -374,12 +595,27 @@ export async function fetchAndCacheAsset(
       const hit = await cache.match(asset.url);
       if (hit) {
         const buf = await hit.arrayBuffer();
-        if (options?.allowSessionVerifiedSkip && verifiedUrlsInSession.has(asset.url)) {
+        const verified = verifiedUrlsInSession.get(asset.url);
+        if (
+          options?.allowSessionVerifiedSkip &&
+          verified &&
+          verified.sha256 === expectedSha256 &&
+          verified.byteLength === buf.byteLength
+        ) {
           return buf;
+        }
+        if (
+          verified &&
+          (verified.sha256 !== expectedSha256 || verified.byteLength !== buf.byteLength)
+        ) {
+          verifiedUrlsInSession.delete(asset.url);
         }
         try {
           await verifyIntegrity(new Uint8Array(buf), asset.sha256, asset.label);
-          verifiedUrlsInSession.add(asset.url);
+          verifiedUrlsInSession.set(asset.url, {
+            sha256: expectedSha256,
+            byteLength: buf.byteLength
+          });
           return buf;
         } catch {
           verifiedUrlsInSession.delete(asset.url);
@@ -393,10 +629,36 @@ export async function fetchAndCacheAsset(
     }
   }
 
-  postProgress(requestId, "downloading", `Downloading ${asset.label}...`, 0);
+  if (checkAbort()) {
+    throw new DOMException("Generation cancelled", "AbortError");
+  }
+
+  const tracker =
+    options?.progressTracker ??
+    createDownloadProgressTracker({
+      emit: (message, pct) => {
+        if (!checkAbort()) {
+          postProgress(requestId, "downloading", message, pct);
+        }
+      }
+    });
+
+  tracker.registerAsset(asset.url, asset.label, asset.maxBytes);
+
   const timeoutMs = options?.timeoutMs ?? GENERATE_DOWNLOAD_TIMEOUT_MS;
   const controller = new AbortController();
-  activeDownloadControllers.set(requestId, controller);
+  registerBatchController(requestId, controller);
+  const externalSignal = options?.signal;
+  const onExternalAbort = (): void => {
+    controller.abort();
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
   let timedOut = false;
   const timer =
     Number.isFinite(timeoutMs) && timeoutMs > 0
@@ -413,7 +675,7 @@ export async function fetchAndCacheAsset(
       credentials: "omit",
       signal: controller.signal
     });
-    if (shouldAbort()) {
+    if (checkAbort()) {
       controller.abort();
       void res.body?.cancel().catch(() => undefined);
       throw new DOMException("Generation cancelled", "AbortError");
@@ -444,20 +706,15 @@ export async function fetchAndCacheAsset(
     const expectedLength =
       !hasContentEncoding && Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : 0;
     const totalBytes = expectedLength > 0 ? expectedLength : asset.maxBytes;
+    tracker.updateAssetTotal(asset.url, totalBytes);
 
     bytes = await readStreamedResponseBytes(
       res,
       expectedLength,
       asset.maxBytes,
-      shouldAbort,
+      checkAbort,
       (loaded) => {
-        const pct = totalBytes > 0 ? Math.min(100, Math.round((loaded / totalBytes) * 100)) : null;
-        postProgress(
-          requestId,
-          "downloading",
-          `Downloading ${asset.label}${pct !== null ? ` (${pct}%)` : ""}`,
-          pct
-        );
+        tracker.updateAssetLoaded(asset.url, loaded);
       },
       controller.signal
     );
@@ -465,7 +722,7 @@ export async function fetchAndCacheAsset(
     if (!controller.signal.aborted) {
       controller.abort();
     }
-    if (shouldAbort()) {
+    if (checkAbort()) {
       throw new DOMException("Generation cancelled", "AbortError");
     }
     if (timedOut) {
@@ -476,13 +733,17 @@ export async function fetchAndCacheAsset(
     if (timer !== null) {
       clearTimeout(timer);
     }
-    if (activeDownloadControllers.get(requestId) === controller) {
-      activeDownloadControllers.delete(requestId);
-    }
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+    unregisterBatchController(requestId, controller);
   }
 
+  tracker.completeAsset(asset.url, bytes.byteLength);
+
   await verifyIntegrity(bytes, asset.sha256, asset.label);
-  verifiedUrlsInSession.add(asset.url);
+  verifiedUrlsInSession.set(asset.url, {
+    sha256: expectedSha256,
+    byteLength: bytes.byteLength
+  });
 
   if (typeof caches !== "undefined") {
     try {
@@ -573,28 +834,64 @@ async function releaseDl2Sessions(): Promise<void> {
   dl2VaeEngine = null;
 }
 
-async function ensureMiniT2iSession(
+export async function ensureMiniT2iSession(
   requestId: number,
   preferredEngine: InferenceEngine
 ): Promise<InferenceEngine> {
-  if (!minit2iTokenizer) {
-    const vocabBuf = await fetchAndCacheAsset(MINIT2I_ASSETS.vocab, requestId);
-    const vocab = JSON.parse(new TextDecoder("utf-8").decode(vocabBuf)) as T5VocabEntry[];
-    minit2iTokenizer = new T5Tokenizer(vocab);
-  }
-
   const targetEngine: InferenceEngine =
     preferredEngine === "webgpu" && minit2iWebGpuFailed ? "wasm" : preferredEngine;
 
   if (minit2iSession && minit2iEngine === targetEngine) {
+    if (!minit2iTokenizer) {
+      const vocabBuf = await fetchAndCacheAsset(MINIT2I_ASSETS.vocab, requestId, {
+        allowSessionVerifiedSkip: true
+      });
+      const vocab = JSON.parse(new TextDecoder("utf-8").decode(vocabBuf)) as T5VocabEntry[];
+      minit2iTokenizer = new T5Tokenizer(vocab);
+    }
     return minit2iEngine;
   }
 
   await releaseDl2Sessions();
   await releaseMiniT2iSession();
 
-  const graphBuf = await fetchAndCacheAsset(MINIT2I_ASSETS.graph, requestId);
-  const weightsBuf = await fetchAndCacheAsset(MINIT2I_ASSETS.weights, requestId);
+  const progressTracker = createDownloadProgressTracker({
+    emit: (message, pct) => postProgress(requestId, "downloading", message, pct)
+  });
+
+  const [vocabBuf, graphBuf, weightsBuf] = await runConcurrentBatch(
+    requestId,
+    (signal) =>
+      [
+        !minit2iTokenizer
+          ? fetchAndCacheAsset(MINIT2I_ASSETS.vocab, requestId, {
+              allowSessionVerifiedSkip: true,
+              progressTracker,
+              signal
+            })
+          : Promise.resolve<ArrayBuffer | null>(null),
+        fetchAndCacheAsset(MINIT2I_ASSETS.graph, requestId, {
+          allowSessionVerifiedSkip: true,
+          progressTracker,
+          signal
+        }),
+        fetchAndCacheAsset(MINIT2I_ASSETS.weights, requestId, {
+          allowSessionVerifiedSkip: true,
+          progressTracker,
+          signal
+        })
+      ] as const
+  );
+
+  if (vocabBuf) {
+    const vocab = JSON.parse(new TextDecoder("utf-8").decode(vocabBuf)) as T5VocabEntry[];
+    minit2iTokenizer = new T5Tokenizer(vocab);
+  }
+
+  if (isCancelled(requestId)) {
+    throw new DOMException("Generation cancelled", "AbortError");
+  }
+
   postProgress(
     requestId,
     "loading",
@@ -719,15 +1016,52 @@ async function handleMiniT2iGenerate(
 
 async function loadDl2TeSession(
   requestId: number,
-  targetEngine: InferenceEngine
+  targetEngine: InferenceEngine,
+  options?: { loadTokenizer?: boolean }
 ): Promise<InferenceEngine> {
   if (dl2TeSession) {
     await dl2TeSession.release().catch(() => undefined);
     dl2TeSession = null;
     dl2TeEngine = null;
   }
-  const teGraph = await fetchAndCacheAsset(DL2_ASSETS.textEncoderGraph, requestId);
-  const teWeights = await fetchAndCacheAsset(DL2_ASSETS.textEncoderWeights, requestId);
+
+  const teProgressTracker = createDownloadProgressTracker({
+    emit: (message, pct) => postProgress(requestId, "downloading", message, pct)
+  });
+
+  const [tokBuf, teGraph, teWeights] = await runConcurrentBatch(
+    requestId,
+    (signal) =>
+      [
+        options?.loadTokenizer && !dl2Tokenizer
+          ? fetchAndCacheAsset(DL2_ASSETS.tokenizer, requestId, {
+              allowSessionVerifiedSkip: true,
+              progressTracker: teProgressTracker,
+              signal
+            })
+          : Promise.resolve<ArrayBuffer | null>(null),
+        fetchAndCacheAsset(DL2_ASSETS.textEncoderGraph, requestId, {
+          allowSessionVerifiedSkip: true,
+          progressTracker: teProgressTracker,
+          signal
+        }),
+        fetchAndCacheAsset(DL2_ASSETS.textEncoderWeights, requestId, {
+          allowSessionVerifiedSkip: true,
+          progressTracker: teProgressTracker,
+          signal
+        })
+      ] as const
+  );
+
+  if (tokBuf) {
+    const tokJson = JSON.parse(new TextDecoder("utf-8").decode(tokBuf)) as QwenTokenizerJson;
+    dl2Tokenizer = new QwenBpeTokenizer(tokJson);
+  }
+
+  if (isCancelled(requestId)) {
+    throw new DOMException("Generation cancelled", "AbortError");
+  }
+
   postProgress(
     requestId,
     "loading",
@@ -753,52 +1087,130 @@ async function loadDl2TeSession(
 
 async function loadDl2DitSession(
   requestId: number,
-  targetEngine: InferenceEngine
-): Promise<InferenceEngine> {
+  targetEngine: InferenceEngine,
+  options?: { prefetchVae?: boolean }
+): Promise<{ actualEngine: InferenceEngine; prefetchedVaeBuf: ArrayBuffer | null }> {
   if (dl2DitSession) {
     await dl2DitSession.release().catch(() => undefined);
     dl2DitSession = null;
     dl2DitEngine = null;
   }
-  const ditGraph = await fetchAndCacheAsset(DL2_ASSETS.transformerGraph, requestId);
-  const ditWeights = await fetchAndCacheAsset(DL2_ASSETS.transformerWeights, requestId);
+
+  const ditProgressTracker = createDownloadProgressTracker({
+    emit: (message, pct) => postProgress(requestId, "downloading", message, pct)
+  });
+
+  const [ditGraph, ditWeights] = await runConcurrentBatch(
+    requestId,
+    (signal) =>
+      [
+        fetchAndCacheAsset(DL2_ASSETS.transformerGraph, requestId, {
+          allowSessionVerifiedSkip: true,
+          progressTracker: ditProgressTracker,
+          signal
+        }),
+        fetchAndCacheAsset(DL2_ASSETS.transformerWeights, requestId, {
+          allowSessionVerifiedSkip: true,
+          progressTracker: ditProgressTracker,
+          signal
+        })
+      ] as const
+  );
+
+  if (isCancelled(requestId)) {
+    throw new DOMException("Generation cancelled", "AbortError");
+  }
+
   postProgress(
     requestId,
     "loading",
     `Loading DreamLite2 DiT (${targetEngine.toUpperCase()})...`,
     null
   );
-  // Use "basic" optimization level to avoid ORT SimplifiedLayerNormFusion bug on this graph.
-  const created = await createSessionWithFallback(
-    ditGraph,
-    targetEngine,
-    "DreamLite2 DiT",
-    {
-      externalData: { path: "transformer.onnx.data", data: ditWeights },
-      graphOptimizationLevel: "basic"
+
+  if (options?.prefetchVae) {
+    const vaeProgressTracker = createDownloadProgressTracker({
+      emit: (message, pct) => postProgress(requestId, "downloading", message, pct)
+    });
+    let createdDit: { session: ort.InferenceSession; actualEngine: InferenceEngine } | null = null;
+    let vaeBuf: ArrayBuffer;
+    try {
+      // Use "basic" optimization level to avoid ORT SimplifiedLayerNormFusion bug on this graph.
+      const [created, fetchedVaeBuf] = await runConcurrentBatch(
+        requestId,
+        (signal) =>
+          [
+            createSessionWithFallback(ditGraph, targetEngine, "DreamLite2 DiT", {
+              externalData: { path: "transformer.onnx.data", data: ditWeights },
+              graphOptimizationLevel: "basic"
+            }).then((res) => {
+              createdDit = res;
+              return res;
+            }),
+            fetchAndCacheAsset(DL2_ASSETS.vaeDecoder, requestId, {
+              allowSessionVerifiedSkip: true,
+              progressTracker: vaeProgressTracker,
+              signal
+            })
+          ] as const
+      );
+      createdDit = created;
+      vaeBuf = fetchedVaeBuf;
+    } catch (err) {
+      if (createdDit) {
+        const orphan = createdDit as {
+          session: ort.InferenceSession;
+          actualEngine: InferenceEngine;
+        };
+        if (isCancelled(requestId)) {
+          await orphan.session.release().catch(() => undefined);
+        } else {
+          if (targetEngine === "webgpu" && orphan.actualEngine === "wasm") {
+            dl2DitWebGpuFailed = true;
+          }
+          dl2DitSession = orphan.session;
+          dl2DitEngine = orphan.actualEngine;
+        }
+      }
+      throw err;
     }
-  );
+    if (targetEngine === "webgpu" && createdDit.actualEngine === "wasm") {
+      dl2DitWebGpuFailed = true;
+    }
+    dl2DitSession = createdDit.session;
+    dl2DitEngine = createdDit.actualEngine;
+    return { actualEngine: createdDit.actualEngine, prefetchedVaeBuf: vaeBuf };
+  }
+
+  // Use "basic" optimization level to avoid ORT SimplifiedLayerNormFusion bug on this graph.
+  const created = await createSessionWithFallback(ditGraph, targetEngine, "DreamLite2 DiT", {
+    externalData: { path: "transformer.onnx.data", data: ditWeights },
+    graphOptimizationLevel: "basic"
+  });
   if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
     dl2DitWebGpuFailed = true;
   }
   dl2DitSession = created.session;
   dl2DitEngine = created.actualEngine;
-  return created.actualEngine;
+  return { actualEngine: created.actualEngine, prefetchedVaeBuf: null };
 }
 
 async function loadDl2VaeSession(
   requestId: number,
   targetEngine: InferenceEngine,
-  allowSessionVerifiedSkip = false
+  allowSessionVerifiedSkip = true,
+  prefetchedVaeBuf: ArrayBuffer | null = null
 ): Promise<InferenceEngine> {
   if (dl2VaeSession) {
     await dl2VaeSession.release().catch(() => undefined);
     dl2VaeSession = null;
     dl2VaeEngine = null;
   }
-  const vaeBuf = await fetchAndCacheAsset(DL2_ASSETS.vaeDecoder, requestId, {
-    allowSessionVerifiedSkip
-  });
+  const vaeBuf =
+    prefetchedVaeBuf ??
+    (await fetchAndCacheAsset(DL2_ASSETS.vaeDecoder, requestId, {
+      allowSessionVerifiedSkip
+    }));
   postProgress(
     requestId,
     "loading",
@@ -819,34 +1231,40 @@ async function loadDl2VaeSession(
   return created.actualEngine;
 }
 
-async function ensureDl2Sessions(
+export async function ensureDl2Sessions(
   requestId: number,
   preferredEngine: InferenceEngine
 ): Promise<InferenceEngine> {
   await releaseMiniT2iSession();
 
-  if (!dl2Tokenizer) {
-    const tokBuf = await fetchAndCacheAsset(DL2_ASSETS.tokenizer, requestId);
+  const teTarget: InferenceEngine =
+    preferredEngine === "webgpu" && dl2TeWebGpuFailed ? "wasm" : preferredEngine;
+  if (!dl2TeSession || dl2TeEngine !== teTarget) {
+    await loadDl2TeSession(requestId, teTarget, { loadTokenizer: true });
+  } else if (!dl2Tokenizer) {
+    const tokBuf = await fetchAndCacheAsset(DL2_ASSETS.tokenizer, requestId, {
+      allowSessionVerifiedSkip: true
+    });
     const tokJson = JSON.parse(new TextDecoder("utf-8").decode(tokBuf)) as QwenTokenizerJson;
     dl2Tokenizer = new QwenBpeTokenizer(tokJson);
   }
 
-  const teTarget: InferenceEngine =
-    preferredEngine === "webgpu" && dl2TeWebGpuFailed ? "wasm" : preferredEngine;
-  if (!dl2TeSession || dl2TeEngine !== teTarget) {
-    await loadDl2TeSession(requestId, teTarget);
-  }
-
   const ditTarget: InferenceEngine =
     preferredEngine === "webgpu" && dl2DitWebGpuFailed ? "wasm" : preferredEngine;
-  if (!dl2DitSession || dl2DitEngine !== ditTarget) {
-    await loadDl2DitSession(requestId, ditTarget);
-  }
-
   const vaeTarget: InferenceEngine =
     preferredEngine === "webgpu" && dl2VaeWebGpuFailed ? "wasm" : preferredEngine;
+
+  let prefetchedVaeBuf: ArrayBuffer | null = null;
+  if (!dl2DitSession || dl2DitEngine !== ditTarget) {
+    const shouldPrefetchVae = !dl2VaeSession || dl2VaeEngine !== vaeTarget;
+    const ditResult = await loadDl2DitSession(requestId, ditTarget, {
+      prefetchVae: shouldPrefetchVae
+    });
+    prefetchedVaeBuf = ditResult.prefetchedVaeBuf;
+  }
+
   if (!dl2VaeSession || dl2VaeEngine !== vaeTarget) {
-    await loadDl2VaeSession(requestId, vaeTarget);
+    await loadDl2VaeSession(requestId, vaeTarget, true, prefetchedVaeBuf);
   }
 
   return dl2DitEngine ?? ditTarget;
@@ -1215,16 +1633,16 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
     },
     cancel: (requestId) => {
       cancelledRequestIds.add(requestId);
+      abortActiveBatches(requestId);
       if (latestGenerateRequestId === requestId) {
         latestGenerateRequestId = 0;
       }
-      activeDownloadControllers.get(requestId)?.abort();
     },
     markLatestGenerate: (requestId) => {
       const previousId = latestGenerateRequestId;
       latestGenerateRequestId = requestId;
       if (previousId !== 0 && previousId !== requestId) {
-        activeDownloadControllers.get(previousId)?.abort();
+        abortActiveBatches(previousId);
       }
     },
     clearSessions: async () => {
