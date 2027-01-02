@@ -21,6 +21,7 @@ import {
   BatchCancelledError,
   BatchQueueRunner,
   BATCH_IMPORT_CONCURRENCY,
+  BATCH_OUTPUT_THUMBNAIL_MAX_DIM,
   BATCH_WATERMARK_LOGO_MAX_BYTES,
   computeBatchEtaMs,
   computeBatchProgressPct,
@@ -3220,5 +3221,262 @@ describe("inspectFilesForQueue", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("BatchQueueRunner 96px output thumbnails", () => {
+  it("encodes 96px PNG thumbnails for transparent outputs and 96px JPEG thumbnails with background fill for opaque outputs", async () => {
+    const origDocument = globalThis.document;
+    const origCreateObjectURL = URL.createObjectURL;
+
+    interface MockThumbCanvasRecord {
+      width: number;
+      height: number;
+      initialWidth: number;
+      initialHeight: number;
+      fillStyle: string;
+      fillRectCalls: Array<[number, number, number, number]>;
+      drawImageCalls: Array<[unknown, number, number, number, number]>;
+      toBlobMime?: string;
+      toBlobQuality?: number;
+      released: boolean;
+    }
+
+    const createdThumbCanvases: MockThumbCanvasRecord[] = [];
+    let urlCounter = 0;
+
+    const mockDocument = {
+      createElement: (tag: string) => {
+        if (tag !== "canvas") {
+          throw new Error(`Unexpected tag: ${tag}`);
+        }
+        const record: MockThumbCanvasRecord = {
+          width: 0,
+          height: 0,
+          initialWidth: 0,
+          initialHeight: 0,
+          fillStyle: "",
+          fillRectCalls: [],
+          drawImageCalls: [],
+          released: false
+        };
+        createdThumbCanvases.push(record);
+        const canvas = {
+          get width() {
+            return record.width;
+          },
+          set width(v: number) {
+            record.width = v;
+            if (v > 0 && record.initialWidth === 0) record.initialWidth = v;
+            if (v === 0) record.released = true;
+          },
+          get height() {
+            return record.height;
+          },
+          set height(v: number) {
+            record.height = v;
+            if (v > 0 && record.initialHeight === 0) record.initialHeight = v;
+            if (v === 0) record.released = true;
+          },
+          getContext: () => ({
+            imageSmoothingEnabled: false,
+            imageSmoothingQuality: "low",
+            set fillStyle(val: string) {
+              record.fillStyle = val;
+            },
+            get fillStyle() {
+              return record.fillStyle;
+            },
+            fillRect: (x: number, y: number, w: number, h: number) => {
+              record.fillRectCalls.push([x, y, w, h]);
+            },
+            drawImage: (src: unknown, x: number, y: number, w: number, h: number) => {
+              record.drawImageCalls.push([src, x, y, w, h]);
+            }
+          }),
+          toBlob: (
+            cb: (blob: Blob | null) => void,
+            mimeType?: string,
+            quality?: number
+          ) => {
+            record.toBlobMime = mimeType;
+            record.toBlobQuality = quality;
+            cb(new Blob([new Uint8Array([1, 2, 3])], { type: mimeType ?? "image/jpeg" }));
+          }
+        };
+        return canvas;
+      }
+    };
+
+    try {
+      (globalThis as unknown as { document: unknown }).document = mockDocument;
+      URL.createObjectURL = () => `blob:thumb-96-${++urlCounter}`;
+
+      const runner = new BatchQueueRunner({
+        decodeFile: async () => makeFakeCanvas(3840, 2160, "decoded-4k"),
+        runEnhanceWorker: async () => {
+          throw new Error("unexpected");
+        },
+        encodeOutput: async canvas => ({
+          blob: new Blob([new Uint8Array([10, 20, 30])], { type: "image/png" }),
+          width: canvas.width,
+          height: canvas.height
+        })
+      });
+
+      const transparentPatches: BatchItemUpdate[] = [];
+      const transparentRecipe: BatchRecipe = {
+        ...DEFAULT_BATCH_RECIPE,
+        export: {
+          ...DEFAULT_BATCH_RECIPE.export,
+          format: "image/png",
+          bgMode: "transparent"
+        }
+      };
+
+      const summary1 = await runner.run(
+        [makeQueueItem("t1", "cutout-4k.png", 3840, 2160)],
+        transparentRecipe,
+        (_id, patch) => transparentPatches.push(patch),
+        new AbortController().signal
+      );
+
+      expect(summary1.completed).toBe(1);
+      const done1 = transparentPatches.find(p => p.status === "done");
+      expect(done1?.outputThumbnailUrl).toBe("blob:thumb-96-1");
+      expect(createdThumbCanvases).toHaveLength(1);
+      expect(createdThumbCanvases[0].initialWidth).toBe(BATCH_OUTPUT_THUMBNAIL_MAX_DIM);
+      expect(createdThumbCanvases[0].initialHeight).toBe(54);
+      expect(createdThumbCanvases[0].toBlobMime).toBe("image/png");
+      expect(createdThumbCanvases[0].toBlobQuality).toBeUndefined();
+      expect(createdThumbCanvases[0].fillRectCalls).toHaveLength(0);
+      expect(createdThumbCanvases[0].released).toBe(true);
+
+      const opaquePatches: BatchItemUpdate[] = [];
+      const opaqueRecipe: BatchRecipe = {
+        ...DEFAULT_BATCH_RECIPE,
+        export: {
+          ...DEFAULT_BATCH_RECIPE.export,
+          format: "image/jpeg",
+          bgMode: "white"
+        }
+      };
+
+      const summary2 = await runner.run(
+        [makeQueueItem("o1", "photo-4k.jpg", 3840, 2160)],
+        opaqueRecipe,
+        (_id, patch) => opaquePatches.push(patch),
+        new AbortController().signal
+      );
+
+      expect(summary2.completed).toBe(1);
+      const done2 = opaquePatches.find(p => p.status === "done");
+      expect(done2?.outputThumbnailUrl).toBe("blob:thumb-96-2");
+      expect(createdThumbCanvases).toHaveLength(2);
+      expect(createdThumbCanvases[1].initialWidth).toBe(BATCH_OUTPUT_THUMBNAIL_MAX_DIM);
+      expect(createdThumbCanvases[1].initialHeight).toBe(54);
+      expect(createdThumbCanvases[1].toBlobMime).toBe("image/jpeg");
+      expect(createdThumbCanvases[1].toBlobQuality).toBe(0.75);
+      expect(createdThumbCanvases[1].fillStyle).toBe("#ffffff");
+      expect(createdThumbCanvases[1].fillRectCalls).toEqual([[0, 0, 96, 54]]);
+      expect(createdThumbCanvases[1].released).toBe(true);
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = origDocument;
+      URL.createObjectURL = origCreateObjectURL;
+    }
+  });
+
+  it("revokes created outputThumbnailUrl when cancelled right after thumbnail encoding", async () => {
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const revoked: string[] = [];
+    URL.revokeObjectURL = (url: string) => {
+      revoked.push(url);
+    };
+
+    try {
+      const controller = new AbortController();
+      const patches: BatchItemUpdate[] = [];
+      const hookCalls: Array<{ w: number; h: number; bg: string; maxDim: number }> = [];
+
+      const runner = new BatchQueueRunner({
+        decodeFile: async () => makeFakeCanvas(3840, 2160, "decoded-4k"),
+        runEnhanceWorker: async () => {
+          throw new Error("unexpected");
+        },
+        encodeOutput: async canvas => ({
+          blob: new Blob([new Uint8Array([1, 2, 3])], { type: "image/webp" }),
+          width: canvas.width,
+          height: canvas.height
+        }),
+        encodeOutputThumbnail: async (canvas, effectiveBg, maxDim) => {
+          hookCalls.push({ w: canvas.width, h: canvas.height, bg: effectiveBg, maxDim });
+          controller.abort();
+          return "blob:aborted-thumb-96";
+        }
+      });
+
+      const summary = await runner.run(
+        [makeQueueItem("c1", "cancel-4k.png", 3840, 2160)],
+        DEFAULT_BATCH_RECIPE,
+        (_id, patch) => patches.push(patch),
+        controller.signal
+      );
+
+      expect(hookCalls).toEqual([
+        { w: 3840, h: 2160, bg: "transparent", maxDim: BATCH_OUTPUT_THUMBNAIL_MAX_DIM }
+      ]);
+      expect(summary.cancelled).toBe(true);
+      expect(summary.completed).toBe(0);
+      expect(revoked).toEqual(["blob:aborted-thumb-96"]);
+      expect(patches.some(p => p.status === "done")).toBe(false);
+      expect(patches[patches.length - 1]?.status).toBe("cancelled");
+    } finally {
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it("completes items with undefined outputThumbnailUrl when thumbnail encoding fails or returns empty", async () => {
+    const patchesByItem = new Map<string, BatchItemUpdate[]>();
+    let callIdx = 0;
+
+    const runner = new BatchQueueRunner({
+      decodeFile: async () => makeFakeCanvas(1920, 1080, "decoded-hd"),
+      runEnhanceWorker: async () => {
+        throw new Error("unexpected");
+      },
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array([4, 5, 6])], { type: "image/png" }),
+        width: canvas.width,
+        height: canvas.height
+      }),
+      encodeOutputThumbnail: async () => {
+        callIdx += 1;
+        if (callIdx === 1) throw new Error("Canvas memory limit exceeded");
+        return "";
+      }
+    });
+
+    const summary = await runner.run(
+      [
+        makeQueueItem("f1", "first.png", 1920, 1080),
+        makeQueueItem("f2", "second.png", 1920, 1080)
+      ],
+      DEFAULT_BATCH_RECIPE,
+      (id, patch) => {
+        const list = patchesByItem.get(id) ?? [];
+        list.push(patch);
+        patchesByItem.set(id, list);
+      },
+      new AbortController().signal
+    );
+
+    expect(summary.completed).toBe(2);
+    expect(summary.failed).toBe(0);
+    const done1 = patchesByItem.get("f1")?.find(p => p.status === "done");
+    const done2 = patchesByItem.get("f2")?.find(p => p.status === "done");
+    expect(done1?.outputBlob).toBeInstanceOf(Blob);
+    expect(done1?.outputThumbnailUrl).toBeUndefined();
+    expect(done2?.outputBlob).toBeInstanceOf(Blob);
+    expect(done2?.outputThumbnailUrl).toBeUndefined();
   });
 });
