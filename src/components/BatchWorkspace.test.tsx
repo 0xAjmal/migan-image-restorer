@@ -572,4 +572,49 @@ describe("BatchWorkspace inline selection, status filter bar, and scoped footer 
     expect(runBtn?.[0]).toContain("disabled");
     expect(zipBtn?.[0]).toContain("disabled");
   });
+
+  it("renders folder-ready empty dropzone copy and Choose images / Choose folder buttons", () => {
+    const html = renderToStaticMarkup(
+      <BatchWorkspace
+        items={[]}
+        recipe={DEFAULT_BATCH_RECIPE}
+        presets={[]}
+        activePresetId=""
+        colorPresets={[]}
+        lutLibrary={[]}
+        onExportRecipeBundle={async () => {}}
+        onImportRecipeBundle={async () => {}}
+        onImportLutFile={async () => {}}
+        engine="wasm"
+        running={false}
+        busy={false}
+        zipping={false}
+        progressPct={null}
+        etaLabel={null}
+        onAddFiles={() => {}}
+        onRemoveItem={() => {}}
+        onRetryItem={() => {}}
+        onRetryFailed={() => {}}
+        onOpenInStudio={() => {}}
+        onPreviewItem={async () => false}
+        onClearQueue={() => {}}
+        onRecipeChange={() => {}}
+        onSelectPreset={() => {}}
+        onSavePreset={() => {}}
+        onDeletePreset={() => {}}
+        onDownloadItem={() => {}}
+        onRunBatch={() => {}}
+        onCancelBatch={() => {}}
+        onDownloadZip={() => {}}
+        onOpenFilePicker={() => {}}
+        onOpenFolderPicker={() => {}}
+      />
+    );
+
+    expect(html).toContain("Drop images or folders here");
+    expect(html).toContain("+ Add images");
+    expect(html).toContain("Add folder");
+    expect(html).toContain("Choose images");
+    expect(html).toContain("Choose folder");
+  });
 });

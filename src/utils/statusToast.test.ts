@@ -36,6 +36,18 @@ describe("shouldShowStatusToast", () => {
       )
     ).toBe(true);
   });
+
+  it("suppresses floating toast when showToast is explicitly false", () => {
+    expect(shouldShowStatusToast("Image loaded.", false, false)).toBe(false);
+    expect(
+      shouldShowStatusToast(
+        "Batch ready. Add images and configure a recipe to process.",
+        false,
+        false
+      )
+    ).toBe(false);
+    expect(shouldShowStatusToast("Copied image to clipboard as PNG.", false, true)).toBe(true);
+  });
 });
 
 describe("classifyStatusToastTone", () => {
