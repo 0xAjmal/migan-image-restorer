@@ -19,6 +19,7 @@
     "benchmark:smoke": "node --experimental-strip-types scripts/benchmark-perf.mjs --smoke && node --experimental-strip-types scripts/benchmark-preview.mjs --smoke",
     "check:contrast": "node scripts/check-contrast.mjs",
     "check:css": "node scripts/check-css.mjs",
+    "check:target-size": "node scripts/check-target-size.mjs",
     "audit": "npm audit --audit-level=high"
   },
   "dependencies": {
@@ -35,9 +36,9 @@
   "devDependencies": {
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.0.0",
-    "@vitejs/plugin-react": "^6.3.1",
+    "@vitejs/plugin-react": "^6.4.0",
     "typescript": "~5.7.2",
-    "vite": "^8.4.3",
+    "vite": "^8.4.6",
     "vitest": "^5.1.2"
   }
 }

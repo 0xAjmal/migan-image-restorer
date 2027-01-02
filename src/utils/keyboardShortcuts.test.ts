@@ -193,6 +193,12 @@ describe("resolveToolShortcut", () => {
     expect(resolveToolShortcut({ key: "S" })).toBe("clone");
     expect(resolveToolShortcut({ key: "j" })).toBe("heal");
     expect(resolveToolShortcut({ key: "J" })).toBe("heal");
+    expect(resolveToolShortcut({ key: "g" })).toBe("dodge");
+    expect(resolveToolShortcut({ key: "G" })).toBe("dodge");
+    expect(resolveToolShortcut({ key: "u" })).toBe("burn");
+    expect(resolveToolShortcut({ key: "U" })).toBe("burn");
+    expect(resolveToolShortcut({ key: "p" })).toBe("sponge");
+    expect(resolveToolShortcut({ key: "P" })).toBe("sponge");
     expect(TOOL_SHORTCUT_KEYS).toEqual({
       object: "O",
       wand: "W",
@@ -204,7 +210,10 @@ describe("resolveToolShortcut", () => {
       hand: "H",
       dustScratch: "D",
       clone: "S",
-      heal: "J"
+      heal: "J",
+      dodge: "G",
+      burn: "U",
+      sponge: "P"
     });
   });
 
@@ -361,8 +370,8 @@ describe("resolveUndoRedoAction", () => {
     ).toBe("none");
   });
 
-  it("routes Ctrl+Z and Ctrl+Y directly to document edits in Restore for clone and heal tools even when mask steps exist", () => {
-    for (const tool of ["clone", "heal"] as const) {
+  it("routes Ctrl+Z and Ctrl+Y directly to document edits in Restore for retouch tools even when mask steps exist", () => {
+    for (const tool of ["clone", "heal", "dodge", "burn", "sponge"] as const) {
       expect(
         resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 2, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
       ).toBe("undo-edit");
@@ -381,8 +390,8 @@ describe("resolveUndoRedoAction", () => {
     }
   });
 
-  it("returns none instead of falling back to mask history for clone and heal when edit history is exhausted", () => {
-    for (const tool of ["clone", "heal"] as const) {
+  it("returns none instead of falling back to mask history for retouch tools when edit history is exhausted", () => {
+    for (const tool of ["clone", "heal", "dodge", "burn", "sponge"] as const) {
       expect(
         resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 2, commandCount: 2, docStateIdx: 0, docStateCount: 1 }))
       ).toBe("none");
@@ -393,8 +402,8 @@ describe("resolveUndoRedoAction", () => {
     }
   });
 
-  it("ignores clone and heal undo/redo in Restore when busy or when export/result overlays are open", () => {
-    for (const tool of ["clone", "heal"] as const) {
+  it("ignores retouch tool undo/redo in Restore when busy or when export/result overlays are open", () => {
+    for (const tool of ["clone", "heal", "dodge", "burn", "sponge"] as const) {
       const activeRetouch = { workspace: "restore" as const, tool, commandIdx: 1, commandCount: 2, docStateIdx: 1, docStateCount: 2 };
       expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeRetouch, busy: true }))).toBe("none");
       expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeRetouch, busy: true }))).toBe("none");
@@ -667,6 +676,121 @@ describe("resolveUndoRedoAction", () => {
       )
     ).toBe("undo-edit");
   });
+
+  it("routes Ctrl+Z and Ctrl+Y to Image Overlay stage history when active", () => {
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 2,
+          overlayHistoryCount: 3,
+          overlayHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-overlay");
+
+    expect(
+      resolveUndoRedoAction(
+        "redo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 1,
+          overlayHistoryCount: 3,
+          overlayHasDrafts: true,
+          docStateIdx: 0,
+          docStateCount: 3
+        })
+      )
+    ).toBe("redo-overlay");
+
+    // Allows undoing back to a deleted overlay even when current draft list is empty
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 1,
+          overlayHistoryCount: 2,
+          overlayHasDrafts: false,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-overlay");
+  });
+
+  it("blocks fallback to undo-edit while unapplied overlay drafts exist, but preserves document undo when none exist", () => {
+    // Active overlay section at history index 0 with drafts still present -> blocked
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 0,
+          overlayHistoryCount: 1,
+          overlayHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    expect(
+      resolveUndoRedoAction(
+        "redo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 1,
+          overlayHistoryCount: 2,
+          overlayHasDrafts: true,
+          docStateIdx: 0,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    // On another Edit section while unapplied overlay drafts exist -> blocked
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: false,
+          annotateActive: false,
+          redactActive: false,
+          overlayHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    // Active overlay section at index 0 with NO unapplied drafts -> falls through to document undo-edit
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 0,
+          overlayHistoryCount: 1,
+          overlayHasDrafts: false,
+          annotateHasDrafts: false,
+          redactHasDrafts: false,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-edit");
+  });
 });
 
 describe("formatEditHistoryTooltip", () => {
@@ -689,8 +813,8 @@ describe("formatEditHistoryTooltip", () => {
     expect(formatEditHistoryTooltip("redo", undefined, "restore")).toBe("Redo edit (Ctrl+Alt+Y)");
   });
 
-  it("uses Ctrl+Z and Ctrl+Y in Restore when clone or heal is active and keeps Ctrl+Alt+Z/Y for mask tools", () => {
-    for (const tool of ["clone", "heal"] as const) {
+  it("uses Ctrl+Z and Ctrl+Y in Restore when a retouch tool is active and keeps Ctrl+Alt+Z/Y for mask tools", () => {
+    for (const tool of ["clone", "heal", "dodge", "burn", "sponge"] as const) {
       expect(formatEditHistoryTooltip("undo", "Clone Stamp", "restore", tool)).toBe("Undo edit: Clone Stamp (Ctrl+Z)");
       expect(formatEditHistoryTooltip("redo", "Healing Brush", "restore", tool)).toBe("Redo edit: Healing Brush (Ctrl+Y)");
       expect(formatEditHistoryTooltip("undo", null, "restore", tool)).toBe("Undo edit (Ctrl+Z)");
@@ -789,7 +913,7 @@ describe("character shortcut modes (single, alt-shift, off) and macOS event.code
   });
 
   it("blocks all 18 character shortcuts in off mode", () => {
-    const toolKeys = ["o", "w", "b", "e", "m", "l", "c", "h", "s", "j"];
+    const toolKeys = ["o", "w", "b", "e", "m", "l", "c", "h", "s", "j", "g", "u", "p"];
     for (const key of toolKeys) {
       expect(resolveToolShortcut({ key }, "off")).toBeNull();
       expect(resolveToolShortcut({ key, altKey: true, shiftKey: true }, "off")).toBeNull();
@@ -830,7 +954,10 @@ describe("character shortcut modes (single, alt-shift, off) and macOS event.code
       { key: "C", macKey: "Ç", code: "KeyC", tool: "colorRange" },
       { key: "H", macKey: "Ó", code: "KeyH", tool: "hand" },
       { key: "S", macKey: "Í", code: "KeyS", tool: "clone" },
-      { key: "J", macKey: "Ô", code: "KeyJ", tool: "heal" }
+      { key: "J", macKey: "Ô", code: "KeyJ", tool: "heal" },
+      { key: "G", macKey: "˝", code: "KeyG", tool: "dodge" },
+      { key: "U", macKey: "¨", code: "KeyU", tool: "burn" },
+      { key: "P", macKey: "∏", code: "KeyP", tool: "sponge" }
     ];
 
     for (const c of cases) {
@@ -913,7 +1040,6 @@ function createExportContext(overrides: Partial<ExportShortcutContext> = {}): Ex
     showProjectsDrawer: false,
     textActive: false,
     pendingSwitch: false,
-    pendingWorkspaceTab: false,
     ...overrides
   };
 }
@@ -933,7 +1059,6 @@ describe("canTriggerExportShortcut", () => {
     expect(canTriggerExportShortcut(createExportContext({ showProjectsDrawer: true }))).toBe(false);
     expect(canTriggerExportShortcut(createExportContext({ textActive: true }))).toBe(false);
     expect(canTriggerExportShortcut(createExportContext({ pendingSwitch: true }))).toBe(false);
-    expect(canTriggerExportShortcut(createExportContext({ pendingWorkspaceTab: true }))).toBe(false);
   });
 });
 

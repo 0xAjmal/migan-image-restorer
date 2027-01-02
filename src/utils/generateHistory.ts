@@ -15,7 +15,7 @@ export interface GenerateHistoryItem {
   steps?: number;
   width: number;
   height: number;
-  modelUsed?: "minit2i" | "nitro-e";
+  modelUsed?: "minit2i" | "dreamlite2";
   engineUsed: InferenceEngine;
   vaeEngineUsed: InferenceEngine;
   ditMs: number;
