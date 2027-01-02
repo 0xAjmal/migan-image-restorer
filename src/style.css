@@ -2300,6 +2300,20 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   font-size: 11px;
 }
 
+.snapshots-preview-notice {
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--status-warning-border);
+  background: var(--surface-amber-notice);
+  color: var(--text-amber-notice);
+}
+
+.snapshots-preview-notice-text {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
 .snapshots-create-foot {
   display: flex;
   align-items: center;
