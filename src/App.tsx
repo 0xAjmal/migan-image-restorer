@@ -171,6 +171,7 @@ import {
   COLLAGE_MAX_IMAGES,
   DEFAULT_COLLAGE_OPTIONS,
   computeCollageProxyDimensions,
+  computeCollageThumbDimensions,
   renderCollageFullResCanvas,
   swapCollageItems,
   type CollageItemMeta,
@@ -6079,12 +6080,23 @@ export default function App() {
         releaseCanvas(decodedCanvas);
         decodedCanvas = null;
 
+        let thumbCanvas: HTMLCanvasElement | null = null;
         let thumbUrl: string;
-        if (decoded.kind !== "native") {
-          const thumbBlob = await canvasToBlob(proxyCanvas, "image/png");
+        try {
+          const thumbDims = computeCollageThumbDimensions(proxyCanvas.width, proxyCanvas.height);
+          thumbCanvas = document.createElement("canvas");
+          thumbCanvas.width = thumbDims.width;
+          thumbCanvas.height = thumbDims.height;
+          const tctx = thumbCanvas.getContext("2d");
+          if (tctx) {
+            tctx.imageSmoothingEnabled = true;
+            tctx.imageSmoothingQuality = "high";
+            tctx.drawImage(proxyCanvas, 0, 0, thumbDims.width, thumbDims.height);
+          }
+          const thumbBlob = await canvasToBlob(thumbCanvas, "image/png");
           thumbUrl = URL.createObjectURL(thumbBlob);
-        } else {
-          thumbUrl = URL.createObjectURL(file);
+        } finally {
+          if (thumbCanvas) releaseCanvas(thumbCanvas);
         }
 
         const id = `col-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
