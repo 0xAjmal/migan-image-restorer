@@ -169,6 +169,8 @@ export type UndoRedoDirection = "undo" | "redo";
 export type UndoRedoAction =
   | "undo-mask"
   | "redo-mask"
+  | "undo-edit-mask"
+  | "redo-edit-mask"
   | "undo-cutout"
   | "redo-cutout"
   | "undo-overlay"
@@ -192,6 +194,10 @@ export interface UndoRedoRoutingContext {
   cutoutActive?: boolean;
   cutoutCommandIdx?: number;
   cutoutCommandCount?: number;
+  editMaskActive?: boolean;
+  editMaskCommandIdx?: number;
+  editMaskCommandCount?: number;
+  editMaskHasMask?: boolean;
   overlayActive?: boolean;
   overlayHistoryIdx?: number;
   overlayHistoryCount?: number;
@@ -405,37 +411,47 @@ export function resolveUndoRedoAction(
     return "none";
   }
   if (ctx.workspace === "edit") {
+    const editMaskIdx = ctx.editMaskCommandIdx ?? 0;
+    const editMaskCount = ctx.editMaskCommandCount ?? 0;
+    const hasEditMaskState = Boolean(
+      ctx.editMaskActive || ctx.editMaskHasMask || editMaskCount > 0 || editMaskIdx > 0
+    );
     const hasStageDrafts = Boolean(ctx.annotateHasDrafts || ctx.redactHasDrafts || ctx.overlayHasDrafts);
     if (ctx.overlayActive) {
       const idx = ctx.overlayHistoryIdx ?? 0;
       const count = ctx.overlayHistoryCount ?? 0;
       if (direction === "undo") {
         if (idx > 0) return "undo-overlay";
-        if (hasStageDrafts) return "none";
+        if (hasStageDrafts || hasEditMaskState) return "none";
       } else {
         if (idx >= 0 && idx < count - 1) return "redo-overlay";
-        if (hasStageDrafts) return "none";
+        if (hasStageDrafts || hasEditMaskState) return "none";
       }
     } else if (ctx.annotateActive) {
       const idx = ctx.annotateHistoryIdx ?? 0;
       const count = ctx.annotateHistoryCount ?? 0;
       if (direction === "undo") {
         if (idx > 0) return "undo-annotate";
-        if (hasStageDrafts) return "none";
+        if (hasStageDrafts || hasEditMaskState) return "none";
       } else {
         if (idx >= 0 && idx < count - 1) return "redo-annotate";
-        if (hasStageDrafts) return "none";
+        if (hasStageDrafts || hasEditMaskState) return "none";
       }
     } else if (ctx.redactActive) {
       const idx = ctx.redactHistoryIdx ?? 0;
       const count = ctx.redactHistoryCount ?? 0;
       if (direction === "undo") {
         if (idx > 0) return "undo-redact";
-        if (hasStageDrafts) return "none";
+        if (hasStageDrafts || hasEditMaskState) return "none";
       } else {
         if (idx >= 0 && idx < count - 1) return "redo-redact";
-        if (hasStageDrafts) return "none";
+        if (hasStageDrafts || hasEditMaskState) return "none";
       }
+    } else if (hasEditMaskState) {
+      if (direction === "undo") {
+        return editMaskIdx > 0 ? "undo-edit-mask" : "none";
+      }
+      return editMaskIdx < editMaskCount ? "redo-edit-mask" : "none";
     } else if (hasStageDrafts) {
       return "none";
     }

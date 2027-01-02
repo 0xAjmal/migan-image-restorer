@@ -1459,6 +1459,50 @@ describe("expandCanvasForOutpaint", () => {
     expect(Array.from(solidData.data.slice(0, 4))).toEqual([0x33, 0x66, 0x99, 255]);
     expect(Array.from(solidData.data.slice(4, 8))).toEqual([100, 150, 200, 255]);
   });
+
+  it("fillTransparentForInpaint handles non-square and empty-tile ROIs without dark fringes in edge and solid modes", () => {
+    // Non-square 6x3 ROI: top row transparent, middle row has semi-transparent dark fringe + opaque warm gold,
+    // bottom row transparent.
+    const w = 6;
+    const h = 3;
+    const buf = new Uint8ClampedArray(w * h * 4);
+    // Row 1: x=0 transparent, x=1 dark fringe (alpha=64 < 128), x=2..3 opaque (240, 180, 60, 255), x=4 dark fringe (alpha=100), x=5 transparent
+    const setPx = (x: number, y: number, r: number, g: number, b: number, a: number) => {
+      const i = (y * w + x) * 4;
+      buf[i] = r;
+      buf[i + 1] = g;
+      buf[i + 2] = b;
+      buf[i + 3] = a;
+    };
+    setPx(1, 1, 8, 8, 8, 64);
+    setPx(2, 1, 240, 180, 60, 255);
+    setPx(3, 1, 240, 180, 60, 255);
+    setPx(4, 1, 12, 12, 12, 100);
+
+    const edgeRoi = { width: w, height: h, data: new Uint8ClampedArray(buf) } as unknown as ImageData;
+    fillTransparentForInpaint(edgeRoi, "edge");
+    for (let i = 0; i < edgeRoi.data.length; i += 4) {
+      expect(Array.from(edgeRoi.data.slice(i, i + 4))).toEqual([240, 180, 60, 255]);
+    }
+
+    const solidRoi = { width: w, height: h, data: new Uint8ClampedArray(buf) } as unknown as ImageData;
+    fillTransparentForInpaint(solidRoi, "solid", "#204060");
+    // Opaque pixels remain untouched, all transparent and semi-transparent fringe pixels become solid color with alpha=255
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        const expected = y === 1 && (x === 2 || x === 3) ? [240, 180, 60, 255] : [0x20, 0x40, 0x60, 255];
+        expect(Array.from(solidRoi.data.slice(i, i + 4))).toEqual(expected);
+      }
+    }
+
+    // Empty non-square tile (5x2) in solid mode fills completely with solid color
+    const emptySolid = { width: 5, height: 2, data: new Uint8ClampedArray(5 * 2 * 4) } as unknown as ImageData;
+    fillTransparentForInpaint(emptySolid, "solid", "#abcdef");
+    for (let i = 0; i < emptySolid.data.length; i += 4) {
+      expect(Array.from(emptySolid.data.slice(i, i + 4))).toEqual([0xab, 0xcd, 0xef, 255]);
+    }
+  });
 });
 
 describe("bidirectional vignette in applyPixelAdjustments", () => {

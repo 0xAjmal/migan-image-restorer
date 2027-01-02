@@ -57,11 +57,28 @@ describe("workspaceGuards", () => {
 
     it("identifies whether drafts are synchronously committable", () => {
       expect(hasCommittableDrafts(["outpaint"])).toBe(false);
+      expect(hasCommittableDrafts(["editMask"])).toBe(false);
+      expect(hasCommittableDrafts(["outpaint", "editMask"])).toBe(false);
       expect(hasCommittableDrafts(["edit"])).toBe(true);
+      expect(hasCommittableDrafts(["edit", "editMask"])).toBe(true);
       expect(hasCommittableDrafts(["annotate"])).toBe(true);
       expect(hasCommittableDrafts(["redact"])).toBe(true);
       expect(hasCommittableDrafts(["lensBlur"])).toBe(true);
       expect(hasCommittableDrafts(["outpaint", "crop"])).toBe(true);
+    });
+
+    it("detects active local mask even when Color & Tone sliders are at defaults", () => {
+      const drafts = getActiveDraftKinds({
+        hasDocument: true,
+        hasEditAdjustments: false,
+        hasEditMask: true,
+        hasCropDraft: false,
+        hasTextDraft: false,
+        hasOutpaintDraft: false,
+        hasCutoutDraft: false
+      });
+      expect(drafts).toEqual(["editMask"]);
+      expect(formatDraftList(drafts)).toBe("Local Mask");
     });
   });
 
@@ -95,6 +112,7 @@ describe("workspaceGuards", () => {
 
     it("returns true when any uncommitted draft is active", () => {
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasEditAdjustments: true })).toBe(true);
+      expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasEditMask: true })).toBe(true);
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasCropDraft: true })).toBe(true);
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasGeometryDraft: true })).toBe(true);
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasTextDraft: true })).toBe(true);

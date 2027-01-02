@@ -1,5 +1,11 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { extractRoiClusters, mergeOverlappingRects } from "./maskRoi";
+import {
+  extractRoiClusters,
+  LAMA_INPUT_SIZE,
+  mergeOverlappingRects,
+  resolveInpaintTransferDimensions
+} from "./maskRoi";
 
 function createMockMaskCanvas(w: number, h: number, paintedRects: { x: number; y: number; w: number; h: number }[]) {
   const data = new Uint8ClampedArray(w * h * 4).fill(255);
@@ -194,5 +200,36 @@ describe("mergeOverlappingRects", () => {
       { x: 10, y: 0, w: 10, h: 10 },
       { x: 0, y: 10, w: 10, h: 10 }
     ]);
+  });
+});
+
+describe("resolveInpaintTransferDimensions", () => {
+  it("caps LaMa transfer dimensions to LAMA_INPUT_SIZE (512) per side while preserving smaller dimensions", () => {
+    expect(LAMA_INPUT_SIZE).toBe(512);
+    expect(resolveInpaintTransferDimensions("lama", 4096, 4096)).toEqual({ width: 512, height: 512 });
+    expect(resolveInpaintTransferDimensions("lama", 2048, 2048)).toEqual({ width: 512, height: 512 });
+    expect(resolveInpaintTransferDimensions("lama", 4096, 2048)).toEqual({ width: 512, height: 512 });
+    expect(resolveInpaintTransferDimensions("lama", 300, 800)).toEqual({ width: 300, height: 512 });
+    expect(resolveInpaintTransferDimensions("lama", 1024, 256)).toEqual({ width: 512, height: 256 });
+    expect(resolveInpaintTransferDimensions("lama", 300, 200)).toEqual({ width: 300, height: 200 });
+  });
+
+  it("preserves MI-GAN transfer dimensions up to 4096 without capping to 512", () => {
+    expect(resolveInpaintTransferDimensions("migan", 4096, 2048)).toEqual({ width: 4096, height: 2048 });
+    expect(resolveInpaintTransferDimensions("migan", 2048, 2048)).toEqual({ width: 2048, height: 2048 });
+    expect(resolveInpaintTransferDimensions("migan", 512, 300)).toEqual({ width: 512, height: 300 });
+  });
+
+  it("regression: Expand restore() and Geometry AI Fill applyGeometry() cap LaMa transfers, avoid full-res pre-fill canvases, and release per-ROI canvases", () => {
+    const appSrc = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+    expect(appSrc).not.toContain("filledCanvas");
+    expect(appSrc).not.toContain("warpedFilled");
+    expect(appSrc).toContain('resolveInpaintTransferDimensions("lama", inferW, inferH)');
+    expect(appSrc).toContain("resolveInpaintTransferDimensions(inpaintModelKey, inferW, inferH)");
+    expect(appSrc).toContain("releaseCanvas(roiImgCanvas)");
+    expect(appSrc).toContain("releaseCanvas(roiMaskCanvas)");
+    expect(appSrc).toContain("releaseCanvas(rawRoi)");
+    expect(appSrc).toContain("releaseCanvas(roiScaled)");
+    expect(appSrc).toContain("releaseCanvas(featherMaskCanvas)");
   });
 });

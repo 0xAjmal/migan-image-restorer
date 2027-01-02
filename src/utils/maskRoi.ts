@@ -14,6 +14,31 @@ export interface RoiCluster {
   downscaled: boolean;
 }
 
+export const LAMA_INPUT_SIZE = 512;
+
+/**
+ * Caps ROI extraction and worker transfer dimensions for fixed-size models.
+ * LaMa always runs at `LAMA_INPUT_SIZE × LAMA_INPUT_SIZE` (512×512), so
+ * clamping each side to `LAMA_INPUT_SIZE` avoids oversized main-thread
+ * pre-fill, multi-megabyte buffer transfers, and duplicate JS resampling.
+ * MI-GAN preserves `inferW × inferH` as sized by `extractRoiClusters`.
+ */
+export function resolveInpaintTransferDimensions(
+  modelKey: "migan" | "lama",
+  inferW: number,
+  inferH: number
+): { width: number; height: number } {
+  const safeW = Math.max(1, Math.round(inferW));
+  const safeH = Math.max(1, Math.round(inferH));
+  if (modelKey === "lama") {
+    return {
+      width: Math.min(safeW, LAMA_INPUT_SIZE),
+      height: Math.min(safeH, LAMA_INPUT_SIZE)
+    };
+  }
+  return { width: safeW, height: safeH };
+}
+
 const CELL = 8;
 
 function rectsOverlap(a: Rect, b: Rect): boolean {

@@ -21,7 +21,6 @@ import {
   embedPngTextChunks,
   formatAutomatic1111Parameters
 } from "../utils/pngMetadata";
-import { RUNTIME_COPY } from "../utils/uiCopy";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
 import {
   GENERATE_HANDOFF_ACTIONS,
@@ -101,7 +100,7 @@ function makeBatchHistory(count: 1 | 2 | 4, batchId = "batch-1", baseSeed = 42):
 describe("GenerateWorkspace", () => {
   it("renders Variations (1, 2, 4) selector, prompt presets, style chips, live token counter, seed lock, and shortcut badge", () => {
     const html = renderToStaticMarkup(
-      <GenerateWorkspace defaultEngine="wasm" onHandoffToWorkspace={() => {}} />
+      <GenerateWorkspace engine="wasm" onHandoffToWorkspace={() => {}} />
     );
 
     expect(html).toContain("GENERATION SETTINGS");
@@ -114,8 +113,13 @@ describe("GenerateWorkspace", () => {
 
     expect(html).toContain("10 / 256 tokens");
     expect(html).toContain('aria-label="Generation model"');
-    expect(html).toContain("MiniT2I-B-16-MF (Default · ~314 MB · MIT)");
-    expect(html).toContain("DreamLite2-mobile (HQ Backup · ~727 MB · NC)");
+    expect(html).toContain("Fast Local Model (Default · ~314 MB)");
+    expect(html).toContain("Alternate Local Model (Backup · ~727 MB)");
+    expect(html).not.toContain("Execution Engine");
+    expect(html).toContain("Processing locally · CPU");
+    expect(html).toContain("First run downloads ~314 MB and caches locally.");
+    expect(html).toContain("Technical details");
+    expect(html).toContain('aria-expanded="false"');
     expect(html).toContain("Pine Greenhouse");
     expect(html).toContain("Sunset Lighthouse");
     expect(html).toContain("Lavender Teacup");
@@ -145,7 +149,7 @@ describe("GenerateWorkspace", () => {
     const history = makeBatchHistory(4, "batch-4", 42);
     const html = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="wasm"
+        engine="wasm"
         onHandoffToWorkspace={() => {}}
         initialHistory={history}
         initialVariations={4}
@@ -174,7 +178,7 @@ describe("GenerateWorkspace", () => {
     const history = makeBatchHistory(1, "batch-1", 77);
     const html = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="wasm"
+        engine="wasm"
         onHandoffToWorkspace={() => {}}
         initialHistory={history}
         initialVariations={1}
@@ -368,7 +372,7 @@ describe("GenerateWorkspace initial layout", () => {
   it("keeps inspector actions focused on Generate 512×512 without duplicate Open in Editor or Download PNG buttons", () => {
     const html = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="wasm"
+        engine="wasm"
         onHandoffToWorkspace={() => {}}
       />
     );
@@ -393,7 +397,7 @@ describe("GenerateWorkspace initial layout", () => {
     const history = makeBatchHistory(4, "batch-4", 418201);
     const html = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="wasm"
+        engine="wasm"
         onHandoffToWorkspace={() => {}}
         initialHistory={history}
         initialVariations={4}
@@ -411,7 +415,7 @@ describe("GenerateWorkspace initial layout", () => {
     const history = makeBatchHistory(4, "batch-4", 418201);
     const html = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="wasm"
+        engine="wasm"
         onHandoffToWorkspace={() => {}}
         initialHistory={history}
         initialVariations={4}
@@ -421,6 +425,7 @@ describe("GenerateWorkspace initial layout", () => {
 
     expect(html).toContain(">Unload Model</button>");
     expect(html).toContain("Model warm in memory");
+    expect(html).not.toContain("GPU/WASM");
   });
 
   it("lazy-mounts GenerateWorkspace in App.tsx and keeps it mounted with display: none and inert across tab switches", () => {
@@ -452,10 +457,11 @@ describe("GenerateWorkspace initial layout", () => {
 
     const uncachedHtml = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="wasm"
+        engine="wasm"
         onHandoffToWorkspace={() => {}}
         onDownloadModel={async () => {}}
         initialBundleStatus={uncachedStatus}
+        initialShowTechnicalDetails={true}
       />
     );
     expect(uncachedHtml).toContain("3 files");
@@ -484,10 +490,11 @@ describe("GenerateWorkspace initial layout", () => {
 
     const partialHtml = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="wasm"
+        engine="wasm"
         onHandoffToWorkspace={() => {}}
         onDownloadModel={async () => {}}
         initialBundleStatus={partialStatus}
+        initialShowTechnicalDetails={true}
       />
     );
     expect(partialHtml).toContain("Partially cached · 2.2 MB / 299.4 MB");
@@ -512,15 +519,87 @@ describe("GenerateWorkspace initial layout", () => {
 
     const cachedHtml = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="wasm"
+        engine="wasm"
         onHandoffToWorkspace={() => {}}
         onDownloadModel={async () => {}}
         initialBundleStatus={cachedStatus}
+        initialShowTechnicalDetails={true}
       />
     );
     expect(cachedHtml).toContain("Cached locally · 299.4 MB");
     expect(cachedHtml).not.toContain(">Download bundle</button>");
     expect(cachedHtml).not.toContain(">Resume bundle</button>");
+  });
+
+  it("reflects live GPU/CPU studio engine in footer and omits ML jargon from default view", () => {
+    const gpuHtml = renderToStaticMarkup(
+      <GenerateWorkspace engine="webgpu" onHandoffToWorkspace={() => {}} />
+    );
+
+    expect(gpuHtml).toContain("GENERATE · 512×512");
+    expect(gpuHtml).toContain("Fast Local Model · On-device");
+    expect(gpuHtml).toContain("On-device Image Generator");
+    expect(gpuHtml).toContain("Processing locally · GPU");
+    expect(gpuHtml).not.toContain("Execution Engine");
+
+    const forbiddenDefaultTerms = [
+      "MeanFlow",
+      "FLAN-T5-Large",
+      "DiT (Q4)",
+      "BoPTW",
+      "CFG-distilled",
+      "CFG-free",
+      "DreamLite2",
+      "Qwen3.5",
+      "TAEF2",
+      "GPTQ",
+      "LUT tokens",
+      "Skipped OOV",
+      "flat/NaN",
+      "cfahlgren1/",
+      "ajmalpy575/"
+    ];
+    for (const term of forbiddenDefaultTerms) {
+      expect(gpuHtml).not.toContain(term);
+    }
+  });
+
+  it("uses plain-language unrecognized words warning instead of Skipped OOV", () => {
+    const history = makeBatchHistory(1, "batch-oov", 99);
+    history[0].unmatchedWords = ["zyxwvut", "qwerty"];
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        engine="webgpu"
+        onHandoffToWorkspace={() => {}}
+        initialHistory={history}
+      />
+    );
+
+    expect(html).toContain("Some words are not recognized by this model: zyxwvut, qwerty");
+    expect(html).not.toContain("Skipped OOV");
+    expect(html).not.toContain("LUT tokens");
+  });
+
+  it("reveals model bundle, architecture metadata, repo slug, and run timings when Technical details is expanded", () => {
+    const history = makeBatchHistory(1, "batch-tech", 77);
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        engine="webgpu"
+        onHandoffToWorkspace={() => {}}
+        initialHistory={history}
+        initialShowTechnicalDetails={true}
+      />
+    );
+
+    expect(html).toContain('aria-expanded="true"');
+    expect(html).toContain("MODEL BUNDLE");
+    expect(html).toContain("MeanFlow");
+    expect(html).toContain("FLAN-T5-Large");
+    expect(html).toContain("cfahlgren1/MiniT2I-B-16-MF-compact-webgpu-int8");
+    expect(html).toContain("Engine key");
+    expect(html).toContain("<code>webgpu</code>");
+    expect(html).toContain("RUN TIMINGS");
+    expect(html).toContain("Seed 77 · Total: 1.52s (WASM) · FLAN-T5-Large · 11 tokens");
   });
 });
 
@@ -672,35 +751,38 @@ describe("GenerateWorkspace error recovery and WebGPU capability checks", () => 
     vi.restoreAllMocks();
   });
 
-  it("disables and labels the WebGPU option when webGpuSupported is false", () => {
+  it("clamps effective engine to CPU when webGpuSupported is false and uses GPU when supported", () => {
     const unsupportedHtml = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="webgpu"
+        engine="webgpu"
         webGpuSupported={false}
+        initialShowTechnicalDetails={true}
         onHandoffToWorkspace={() => {}}
       />
     );
 
-    expect(unsupportedHtml).toContain(`value="webgpu" disabled=""`);
-    expect(unsupportedHtml).toContain(RUNTIME_COPY.engineGpuUnavailable);
-    expect(unsupportedHtml).toContain("WASM (CPU fallback)");
+    expect(unsupportedHtml).toContain("Processing locally · CPU");
+    expect(unsupportedHtml).toContain("<code>wasm</code>");
+    expect(unsupportedHtml).not.toContain("Execution Engine");
 
     const supportedHtml = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="webgpu"
+        engine="webgpu"
         webGpuSupported={true}
+        initialShowTechnicalDetails={true}
         onHandoffToWorkspace={() => {}}
       />
     );
 
-    expect(supportedHtml).not.toContain(`value="webgpu" disabled=""`);
-    expect(supportedHtml).toContain("WebGPU (recommended)");
+    expect(supportedHtml).toContain("Processing locally · GPU");
+    expect(supportedHtml).toContain("<code>webgpu</code>");
+    expect(supportedHtml).not.toContain("Execution Engine");
   });
 
   it("renders InferenceErrorBanner with recovery actions and fallback notice instead of static generate-error-card", () => {
     const html = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="webgpu"
+        engine="webgpu"
         webGpuSupported={true}
         onHandoffToWorkspace={() => {}}
         initialError={{
@@ -728,7 +810,7 @@ describe("GenerateWorkspace error recovery and WebGPU capability checks", () => 
   it("renders Clear cache & Retry action for download and integrity errors in GenerateWorkspace", () => {
     const html = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="wasm"
+        engine="wasm"
         webGpuSupported={false}
         onHandoffToWorkspace={() => {}}
         initialError={{
@@ -865,7 +947,7 @@ describe("GenerateWorkspace error recovery and WebGPU capability checks", () => 
 describe("GenerateWorkspace accessibility semantics", () => {
   it("omits nested role=main and aria-label on studio-body", () => {
     const html = renderToStaticMarkup(
-      <GenerateWorkspace defaultEngine="wasm" onHandoffToWorkspace={() => {}} />
+      <GenerateWorkspace engine="wasm" onHandoffToWorkspace={() => {}} />
     );
 
     expect(html).toContain('<div class="studio-body">');
@@ -879,7 +961,7 @@ describe("GenerateWorkspace accessibility semantics", () => {
 
     const html = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="wasm"
+        engine="wasm"
         onHandoffToWorkspace={() => {}}
         initialHistory={history}
         initialVariations={1}
@@ -887,14 +969,14 @@ describe("GenerateWorkspace accessibility semantics", () => {
     );
 
     expect(html).toContain(
-      '<span class="generate-oov-warning" role="status" aria-live="polite">Skipped OOV: cyberpunk, vaporwave</span>'
+      '<span class="generate-oov-warning" role="status" aria-live="polite">Some words are not recognized by this model: cyberpunk, vaporwave</span>'
     );
   });
 
   it("exposes progressbar ARIA attributes and polite status live region in focus view", () => {
     const html = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="wasm"
+        engine="wasm"
         onHandoffToWorkspace={() => {}}
         initialVariations={1}
         initialRunning={true}
@@ -915,7 +997,7 @@ describe("GenerateWorkspace accessibility semantics", () => {
   it("applies role=status and progressbar only to the active pending slot in variation grid", () => {
     const html = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="wasm"
+        engine="wasm"
         onHandoffToWorkspace={() => {}}
         initialVariations={4}
         initialRunning={true}
@@ -952,7 +1034,7 @@ describe("GenerateWorkspace accessibility semantics", () => {
 
   it("keeps a persistent role=alert container when idle and wraps InferenceErrorBanner when an error occurs", () => {
     const idleHtml = renderToStaticMarkup(
-      <GenerateWorkspace defaultEngine="wasm" onHandoffToWorkspace={() => {}} />
+      <GenerateWorkspace engine="wasm" onHandoffToWorkspace={() => {}} />
     );
 
     expect(idleHtml).toContain('<div role="alert" class="sr-only"></div>');
@@ -960,7 +1042,7 @@ describe("GenerateWorkspace accessibility semantics", () => {
 
     const errorHtml = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="wasm"
+        engine="wasm"
         onHandoffToWorkspace={() => {}}
         initialError={{
           code: "network_error",
