@@ -233,6 +233,31 @@ describe("Edit local mask proxy preview, cached bounds, and full-res commit pari
     const fullMid = radFull.data[(180 * nativeW + 420) * 4];
     const proxyMid = radProxy.data[(45 * proxyW + 105) * 4];
     expect(Math.abs(fullMid - proxyMid)).toBeLessThanOrEqual(4);
+
+    // Elliptical rotated radial gradient preview vs full-res commit
+    const ellipse = { radiusX: 120, radiusY: 40, rotationDeg: 90 };
+    const ellProxy = createMockMaskCanvas(proxyW, proxyH);
+    const ellFull = createMockMaskCanvas(nativeW, nativeH);
+    renderRadialGradientMaskProxy(
+      ellProxy.ctx,
+      nativeW,
+      nativeH,
+      proxyW,
+      proxyH,
+      center,
+      120,
+      20,
+      false,
+      ellipse
+    );
+    applyRadialGradientToCanvas(ellFull.ctx, nativeW, nativeH, center, 120, 20, false, ellipse);
+    // At 90deg rotation, the long axis (120px native = 30px proxy) is vertical and short axis (40px native = 10px proxy) is horizontal
+    // Point 80px above center (y=100 native, y=25 proxy) is inside the rotated long axis -> selected (0)
+    expect(ellFull.data[(100 * nativeW + 320) * 4]).toBe(0);
+    expect(ellProxy.data[(25 * proxyW + 80) * 4]).toBe(0);
+    // Point 80px right of center (x=400 native, x=100 proxy) is outside the rotated short axis + feather (40 + 20 = 60) -> unmasked (255)
+    expect(ellFull.data[(180 * nativeW + 400) * 4]).toBe(255);
+    expect(ellProxy.data[(45 * proxyW + 100) * 4]).toBe(255);
   });
 
   it("uses cached base bounds to prevent full-canvas readback in applyFeatherToCanvas during proxy and full-res feathering", () => {

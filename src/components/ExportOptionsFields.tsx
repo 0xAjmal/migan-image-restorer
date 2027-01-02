@@ -155,7 +155,6 @@ export interface ExportOptionsFieldsProps {
   avifSpeedAriaLabel?: string;
   targetSizeLabel?: string;
   targetSizeAriaLabel?: string;
-  bgModeAriaLabel?: string;
   bgOptionLabels?: ExportBgOptionLabels;
   metadataFieldClassName?: string;
   metadataAriaLabel?: string;
@@ -183,7 +182,6 @@ export function ExportOptionsFields({
   avifSpeedAriaLabel = "Encoding speed",
   targetSizeLabel = "Target file size (KB, optional)",
   targetSizeAriaLabel,
-  bgModeAriaLabel,
   bgOptionLabels,
   metadataFieldClassName = "field full",
   metadataAriaLabel = "Metadata policy"
@@ -286,7 +284,6 @@ export function ExportOptionsFields({
       <label className="field">
         Background / Alpha
         <select
-          aria-label={bgModeAriaLabel}
           value={effectiveBgMode}
           disabled={disabled}
           onChange={e => onBgModeChange(e.target.value as ExportBgMode)}

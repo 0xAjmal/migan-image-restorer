@@ -3,6 +3,7 @@ import type { WorkspaceTab } from "../types/document";
 export type WorkspaceDraftKind =
   | "comparison"
   | "segment"
+  | "lensBlur"
   | "cutout"
   | "outpaint"
   | "crop"
@@ -42,6 +43,7 @@ export interface WorkspaceDraftInspectionInput {
   overlayCount?: number;
   hasSegmentDraft?: boolean;
   canApplySegmentDraft?: boolean;
+  hasLensBlurDraft?: boolean;
   hasColorAdjustments?: boolean;
   modifiedAdjustmentCount?: number;
 }
@@ -96,6 +98,16 @@ export function inspectWorkspaceDraft(
         ? "You have an unapplied object selection draft on the canvas. Apply it to the mask or discard it before switching tabs."
         : "Your object selection is still encoding. Wait for the preview to finish or discard it before switching tabs.",
       canApply
+    };
+  }
+
+  if (input.workspace === "enhance" && input.hasLensBlurDraft) {
+    return {
+      kind: "lensBlur",
+      title: "Uncommitted Lens Blur preview",
+      description:
+        "You have an active Lens Blur depth session on the canvas. Apply Lens Blur or discard the depth map before switching tabs.",
+      canApply: true
     };
   }
 
@@ -274,6 +286,7 @@ export function discardEditDraftStages(handlers: EditDraftDiscardHandlers): void
 
 export interface ApplyDraftHandlers {
   applyComparisonOrCutout: () => void | boolean | Promise<void | boolean>;
+  applyLensBlur: () => boolean | Promise<boolean>;
   applyCrop: () => void | boolean | Promise<void | boolean>;
   applyGeometry: () => boolean | Promise<boolean>;
   applyText: () => void | boolean | Promise<void | boolean>;
@@ -297,6 +310,8 @@ export async function executeApplyAndSwitch(
   try {
     if (draftKind === "comparison" || draftKind === "cutout") {
       applied = await handlers.applyComparisonOrCutout();
+    } else if (draftKind === "lensBlur") {
+      applied = await handlers.applyLensBlur();
     } else if (draftKind === "crop") {
       applied = await handlers.applyCrop();
     } else if (draftKind === "geometry") {

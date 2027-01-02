@@ -61,6 +61,39 @@ describe("inspectWorkspaceDraft", () => {
     expect(draft?.canApply).toBe(true);
   });
 
+  it("detects active Enhance Lens Blur depth session with Apply & switch enabled", () => {
+    const draft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "enhance",
+        hasLensBlurDraft: true
+      })
+    );
+    expect(draft).not.toBeNull();
+    expect(draft?.kind).toBe("lensBlur");
+    expect(draft?.canApply).toBe(true);
+
+    // Non-enhance workspaces ignore hasLensBlurDraft
+    expect(
+      inspectWorkspaceDraft(
+        baseInput({
+          workspace: "edit",
+          hasLensBlurDraft: true
+        })
+      )
+    ).toBeNull();
+
+    // Comparison preview takes precedence over Lens Blur draft
+    const comparisonDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "enhance",
+        showResult: true,
+        comparisonSource: "enhance",
+        hasLensBlurDraft: true
+      })
+    );
+    expect(comparisonDraft?.kind).toBe("comparison");
+  });
+
   it("detects active Crop selection with Apply & switch enabled", () => {
     const draft = inspectWorkspaceDraft(
       baseInput({
@@ -358,6 +391,7 @@ describe("executeApplyAndSwitch", () => {
   function makeHandlers(overrides: Partial<Parameters<typeof executeApplyAndSwitch>[1]> = {}) {
     return {
       applyComparisonOrCutout: vi.fn(),
+      applyLensBlur: vi.fn(async () => true),
       applyCrop: vi.fn(),
       applyGeometry: vi.fn(async () => true),
       applyText: vi.fn(),
@@ -449,6 +483,28 @@ describe("executeApplyAndSwitch", () => {
     const switchedFail = await executeApplyAndSwitch(
       "color",
       makeHandlers({ applyColor: vi.fn(() => false) }),
+      onSwitchFail
+    );
+    expect(switchedFail).toBe(false);
+    expect(onSwitchFail).not.toHaveBeenCalled();
+  });
+
+  it("awaits async applyLensBlur and aborts switch if it returns false", async () => {
+    const onSwitchSuccess = vi.fn();
+    const applyLensBlurOk = vi.fn(async () => true);
+    const switchedOk = await executeApplyAndSwitch(
+      "lensBlur",
+      makeHandlers({ applyLensBlur: applyLensBlurOk }),
+      onSwitchSuccess
+    );
+    expect(switchedOk).toBe(true);
+    expect(applyLensBlurOk).toHaveBeenCalledTimes(1);
+    expect(onSwitchSuccess).toHaveBeenCalledTimes(1);
+
+    const onSwitchFail = vi.fn();
+    const switchedFail = await executeApplyAndSwitch(
+      "lensBlur",
+      makeHandlers({ applyLensBlur: vi.fn(async () => false) }),
       onSwitchFail
     );
     expect(switchedFail).toBe(false);

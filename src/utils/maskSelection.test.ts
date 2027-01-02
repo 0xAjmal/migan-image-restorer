@@ -817,4 +817,38 @@ describe("continuous Edit mask operations (feather, linear gradient, radial grad
     expect(inv[(50 * w + 50) * 4]).toBe(255);
     expect(inv[(50 * w + 95) * 4]).toBe(0);
   });
+
+  it("generateRadialGradientMaskRgba rasterizes rotated elliptical masks with smoothstep falloff and inversion", () => {
+    const w = 120;
+    const h = 120;
+    // Horizontal ellipse (rx=30, ry=10, feather=10) rotated 90 deg -> vertical major axis (30) and horizontal minor axis (10)
+    const rot90 = generateRadialGradientMaskRgba(w, h, { x: 60, y: 60 }, 30, 10, false, {
+      radiusX: 30,
+      radiusY: 10,
+      rotationDeg: 90
+    });
+
+    // Along vertical major axis: y = 60 + 25 = 85 is inside inner ellipse (25 <= 30) -> 0
+    expect(rot90[(85 * w + 60) * 4]).toBe(0);
+    // Mid-feather along vertical major axis: y = 60 + 35 = 95 (t = 0.5 -> smoothstep 0.5 -> ~128)
+    expect(rot90[(95 * w + 60) * 4]).toBe(128);
+    // Outside outer vertical boundary: y = 60 + 42 = 102 -> 255
+    expect(rot90[(102 * w + 60) * 4]).toBe(255);
+
+    // Along horizontal minor axis: x = 60 + 8 = 68 is inside (8 <= 10) -> 0
+    expect(rot90[(60 * w + 68) * 4]).toBe(0);
+    // Mid-feather along horizontal minor axis: x = 60 + 15 = 75 (t = 0.5 -> 128)
+    expect(rot90[(60 * w + 75) * 4]).toBe(128);
+    // Outside outer horizontal boundary: x = 60 + 22 = 82 -> 255
+    expect(rot90[(60 * w + 82) * 4]).toBe(255);
+
+    // Inverted reverses inner (255) and outer (0)
+    const invRot90 = generateRadialGradientMaskRgba(w, h, { x: 60, y: 60 }, 30, 10, true, {
+      radiusX: 30,
+      radiusY: 10,
+      rotationDeg: 90
+    });
+    expect(invRot90[(85 * w + 60) * 4]).toBe(255);
+    expect(invRot90[(60 * w + 82) * 4]).toBe(0);
+  });
 });
