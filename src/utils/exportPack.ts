@@ -237,8 +237,6 @@ export const EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = [
   }
 ];
 
-export const MARKETPLACE_PACK_PRESET_IDS: ReadonlyArray<string> = MARKETPLACE_EXPORT_PRESETS.map(p => p.id);
-
 export const SOCIAL_PACK_PRESET_IDS: ReadonlyArray<string> = [
   "ig-post",
   "ig-portrait",

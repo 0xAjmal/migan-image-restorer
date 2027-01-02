@@ -59,10 +59,6 @@ export function areExportPrefsEqual(a: ExportPrefs, b: ExportPrefs): boolean {
   );
 }
 
-export function isDefaultExportPrefs(prefs: ExportPrefs): boolean {
-  return areExportPrefsEqual(prefs, DEFAULT_EXPORT_PREFS);
-}
-
 export function sanitizeExportPrefs(raw: unknown): ExportPrefs {
   const root = isRecord(raw) ? raw : {};
 

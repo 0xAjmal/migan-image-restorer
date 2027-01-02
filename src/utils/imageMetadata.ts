@@ -2838,12 +2838,6 @@ export async function injectImageMetadata(
 // UI Status & Policy Copy Helpers
 // ============================================================================
 
-export function formatMetadataPolicyLabel(policy: MetadataPolicy): string {
-  if (policy === "preserve_all") return "Preserve All Metadata";
-  if (policy === "strip_all") return "Strip All Metadata";
-  return "Strip GPS / Preserve Safe";
-}
-
 export function formatMetadataPolicyShortLabel(policy: MetadataPolicy): string {
   if (policy === "preserve_all") return "Preserve All";
   if (policy === "strip_all") return "Strip All";
