@@ -321,8 +321,10 @@ import { computeAspectLockedDimensions, parseDimensionDraft } from "./utils/expo
 import {
   classifyImageFile,
   computeFitDimensions,
+  extractDroppedFiles,
   getUnsupportedFormatGuidance,
   isSupportedImageFile,
+  MAX_DROP_FILES,
   resolveImageFormatLabel,
   resolveImageMimeType,
   routeDroppedFiles,
@@ -869,6 +871,7 @@ export default function App() {
   const fileRef = useRef<HTMLInputElement>(null);
   const kromaFileRef = useRef<HTMLInputElement>(null);
   const batchFileRef = useRef<HTMLInputElement>(null);
+  const batchFolderRef = useRef<HTMLInputElement>(null);
   const maskFileRef = useRef<HTMLInputElement>(null);
   const requestControllerRef = useRef<WorkerRequestController | null>(null);
   const cancelEpochRef = useRef<number>(0);
@@ -987,7 +990,12 @@ export default function App() {
   const imgInfoRef = useRef<string>("");
   const busyRef = useRef<boolean>(false);
   const batchRunningRef = useRef<boolean>(false);
-  const handleDroppedFilesRef = useRef<(files: FileList | readonly File[] | null | undefined) => void>(() => {});
+  const handleDroppedFilesRef = useRef<
+    (
+      files: FileList | readonly File[] | null | undefined,
+      options?: { fromDirectory?: boolean; truncated?: boolean }
+    ) => void
+  >(() => {});
   const primaryMod = useMemo(() => getPrimaryModifierLabel(), []);
   const initialRouteCmd = useMemo(
     () => (typeof window !== "undefined" ? parseUrlCommand(window.location.search, window.location.hash) : null),
@@ -3541,6 +3549,7 @@ export default function App() {
     const hasDraggedFiles = (dt: DataTransfer | null): boolean => {
       if (!dt) return false;
       if (dt.files && dt.files.length > 0) return true;
+      if (dt.items && dt.items.length > 0) return true;
       return Array.from(dt.types || []).includes("Files");
     };
 
@@ -3555,7 +3564,12 @@ export default function App() {
       e.preventDefault();
       stageDragDepthRef.current = 0;
       setStageDragOver(false);
-      handleDroppedFilesRef.current(e.dataTransfer?.files);
+      void extractDroppedFiles(e.dataTransfer).then(result => {
+        handleDroppedFilesRef.current(result.files, {
+          fromDirectory: result.fromDirectory,
+          truncated: result.truncated
+        });
+      });
     };
 
     window.addEventListener("dragover", onWindowDragOver);
@@ -12120,13 +12134,29 @@ export default function App() {
     );
   }
 
-  async function addBatchFiles(fileList: FileList | File[], extraSkippedCount = 0) {
+  async function addBatchFiles(
+    fileList: FileList | readonly File[],
+    extraSkippedCount = 0,
+    options?: { fromDirectory?: boolean; truncated?: boolean; source?: "drop" | "picker" }
+  ) {
+    if (batchRunningRef.current || batchRunning) {
+      setMessage("A batch job is currently running. Stop it before adding new files.");
+      return;
+    }
     const rawFiles = Array.from(fileList);
     const incoming = rawFiles.filter(isSupportedImageFile);
     const skippedCount = rawFiles.length - incoming.length + extraSkippedCount;
     if (incoming.length === 0) {
       setStatus("error");
-      setMessage("Please choose supported image files (PNG, JPG, WebP, BMP, RAW, TIFF, or SVG).");
+      if (options?.fromDirectory) {
+        setMessage(
+          options.source === "picker"
+            ? "No supported images were found in the selected folder (PNG, JPG, WebP, BMP, RAW, TIFF, or SVG)."
+            : "No supported images were found in the dropped folder (PNG, JPG, WebP, BMP, RAW, TIFF, or SVG)."
+        );
+      } else {
+        setMessage("Please choose supported image files (PNG, JPG, WebP, BMP, RAW, TIFF, or SVG).");
+      }
       return;
     }
 
@@ -12172,13 +12202,22 @@ export default function App() {
       skippedCount > 0
         ? ` (skipped ${skippedCount} unsupported ${skippedCount === 1 ? "file" : "files"})`
         : "";
-    setMessage(`Added ${entries.length} ${entries.length === 1 ? "image" : "images"} to batch queue${skippedNote}.`);
+    const truncatedNote = options?.truncated
+      ? ` · Folder scan capped at ${MAX_DROP_FILES} files`
+      : "";
+    setMessage(
+      `Added ${entries.length} ${entries.length === 1 ? "image" : "images"} to batch queue${skippedNote}${truncatedNote}.`
+    );
   }
 
-  function handleDroppedFiles(fileList: FileList | readonly File[] | null | undefined) {
+  function handleDroppedFiles(
+    fileList: FileList | readonly File[] | null | undefined,
+    options?: { fromDirectory?: boolean; truncated?: boolean }
+  ) {
     const route = routeDroppedFiles(fileList, {
       busy: busyRef.current || busy,
-      batchRunning: batchRunningRef.current || batchRunning
+      batchRunning: batchRunningRef.current || batchRunning,
+      fromDirectory: options?.fromDirectory
     });
     if (route.action === "ignore") return;
     if (route.action === "blocked") {
@@ -12195,7 +12234,11 @@ export default function App() {
       return;
     }
     switchWorkspace("batch");
-    void addBatchFiles(route.files, route.skippedCount);
+    void addBatchFiles(route.files, route.skippedCount, {
+      fromDirectory: options?.fromDirectory,
+      truncated: options?.truncated,
+      source: "drop"
+    });
   }
   handleDroppedFilesRef.current = handleDroppedFiles;
 
@@ -14685,6 +14728,7 @@ export default function App() {
           {workspace === "batch" ? (
             <div className="file-control">
               <button className="primary" onClick={() => batchFileRef.current?.click()} disabled={batchRunning}>＋ Add images</button>
+              <button className="subtle" onClick={() => batchFolderRef.current?.click()} disabled={batchRunning}>Add folder</button>
               <input
                 ref={batchFileRef}
                 type="file"
@@ -14694,6 +14738,22 @@ export default function App() {
                 onChange={e => {
                   if (e.target.files && e.target.files.length > 0) {
                     void addBatchFiles(e.target.files);
+                  }
+                  e.target.value = "";
+                }}
+              />
+              <input
+                ref={batchFolderRef}
+                type="file"
+                multiple
+                webkitdirectory=""
+                hidden
+                onChange={e => {
+                  if (e.target.files && e.target.files.length > 0) {
+                    void addBatchFiles(e.target.files, 0, {
+                      fromDirectory: true,
+                      source: "picker"
+                    });
                   }
                   e.target.value = "";
                 }}
@@ -15322,7 +15382,7 @@ export default function App() {
             zipping={batchZipping}
             progressPct={batchTelemetry?.progressPct ?? null}
             etaLabel={formatBatchEta(batchTelemetry?.etaMs ?? null)}
-            onAddFiles={files => { void addBatchFiles(files); }}
+            onAddFiles={(files, options) => { void addBatchFiles(files, 0, options); }}
             onToggleItemIncluded={toggleBatchItemIncluded}
             onSetItemsIncluded={setBatchItemsIncluded}
             onRemoveSelected={removeSelectedBatchItems}
@@ -15346,6 +15406,7 @@ export default function App() {
             onCancelBatch={cancelBatch}
             onDownloadZip={() => { void downloadBatchZip(); }}
             onOpenFilePicker={() => batchFileRef.current?.click()}
+            onOpenFolderPicker={() => batchFolderRef.current?.click()}
           />
         )}
 
@@ -15546,7 +15607,12 @@ export default function App() {
                   e.preventDefault();
                   stageDragDepthRef.current = 0;
                   setStageDragOver(false);
-                  handleDroppedFiles(e.dataTransfer.files);
+                  void extractDroppedFiles(e.dataTransfer).then(result => {
+                    handleDroppedFiles(result.files, {
+                      fromDirectory: result.fromDirectory,
+                      truncated: result.truncated
+                    });
+                  });
                 }}
               >
                 <div
